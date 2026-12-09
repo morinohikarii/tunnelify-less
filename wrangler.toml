@@ -1,0 +1,21 @@
+# Tunnelify Panel — serverless (Cloudflare Workers + D1)
+# Deploy with your OWN Cloudflare account. Never put a real API token
+# in this file. See README.md for the deploy steps.
+
+name = "tunnelify-less"
+main = "worker.js"
+compatibility_date = "2026-12-09"
+
+# D1 database. Create it first:
+#   npx wrangler d1 create tunnelify-less-db
+# then paste the returned database_id below and apply the schema:
+#   npx wrangler d1 execute tunnelify-less-db --file=schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "tunnelify-less-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Daily cron: expires users past their expiry date and rolls the
+# daily quota counters to a fresh row.
+[triggers]
+crons = ["0 0 * * *"]
