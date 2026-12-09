@@ -289,7 +289,13 @@ test("UI loads and setup is required on first run", async () => {
   const env = freshEnv();
   const home = await call(env, req("/"));
   assert.equal(home.status, 200);
-  assert.match(await home.text(), /Tunnelify Panel/);
+  const html = await home.text();
+  assert.match(html, /Tunnelify Panel/);
+  // boot-failure UI: if the first API call fails the page must show an
+  // error card with a retry button instead of staying blank forever.
+  assert.match(html, /id="bootErr"/);
+  assert.match(html, /id="bootRetry"/);
+  assert.match(html, /error:"network"/);
   const pub = await call(env, req("/api/config-public"));
   assert.equal((await jsonBody(pub)).setupNeeded, true);
   const me = await call(env, req("/api/me"));
