@@ -13,7 +13,7 @@
 import { qrcodegen } from "./qrcodegen.js";
 import { UI_HTML } from "./ui.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 export const FREE_LIMITS = {
   requestsPerDay: 100000,
   d1ReadsPerDay: 5000000,
@@ -190,6 +190,107 @@ export function randomHex(nBytes) {
   return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/* ---------------- VLESS proxy (tunnel) helpers ---------------- */
+/* Clean-room implementation from the public VLESS spec. The client
+ * request header is:
+ *   1 byte  version (0x00)
+ *   16 bytes UUID
+ *   1 byte  addon length M (0 for plain VLESS)
+ *   M bytes addon
+ *   1 byte  command (0x01 TCP, 0x02 UDP, 0x03 MUX)
+ *   2 bytes port (big-endian)
+ *   1 byte  address type (0x01 IPv4, 0x02 domain, 0x03 IPv6)
+ *   address bytes (4 / 1+len / 16)
+ *   then the raw stream.
+ * The server replies with 2 bytes (version 0x00, addon length 0x00)
+ * and then the raw stream. Only TCP (0x01) is proxied here; UDP/MUX
+ * connections are closed. No code is copied from any proxy project. */
+
+export function uuidBytesToString(b) {
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16)
+    + "-" + h.slice(16, 20) + "-" + h.slice(20);
+}
+
+export function uuidStringToBytes(s) {
+  const h = String(s || "").replace(/-/g, "");
+  if (!/^[0-9a-fA-F]{32}$/.test(h)) return null;
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/* Parse a VLESS request header from the front of `buf` (Uint8Array).
+ * Returns null when the buffer is too short to hold the full header
+ * (the caller should wait for more bytes), { error } on a malformed
+ * header, or the parsed header with headerLen + payload view. */
+export function parseVlessHeader(buf) {
+  if (buf.length < 22) return null; // 1 + 16 + 1 + 1 + 2 + 1 minimum
+  let o = 0;
+  const version = buf[o++];
+  if (version !== 0) return { error: "unsupported vless version: " + version };
+  const uuid = uuidBytesToString(buf.slice(o, o + 16));
+  o += 16;
+  const addonLen = buf[o++];
+  if (buf.length < o + addonLen + 1 + 2 + 1) return null;
+  o += addonLen;
+  const command = buf[o++];
+  const port = (buf[o] << 8) | buf[o + 1];
+  o += 2;
+  const atype = buf[o++];
+  let address;
+  if (atype === 1) {
+    if (buf.length < o + 4) return null;
+    address = [...buf.slice(o, o + 4)].join(".");
+    o += 4;
+  } else if (atype === 2) {
+    if (buf.length < o + 1) return null;
+    const len = buf[o++];
+    if (buf.length < o + len) return null;
+    address = new TextDecoder().decode(buf.slice(o, o + len));
+    o += len;
+  } else if (atype === 3) {
+    if (buf.length < o + 16) return null;
+    const parts = [];
+    for (let i = 0; i < 16; i += 2) {
+      parts.push(((buf[o + i] << 8) | buf[o + i + 1]).toString(16));
+    }
+    address = parts.join(":");
+    o += 16;
+  } else {
+    return { error: "unknown address type: " + atype };
+  }
+  return { version, uuid, command, port, atype, address,
+    headerLen: o, payload: buf.slice(o) };
+}
+
+/* Return a copy of a VLESS request buffer with the UUID (bytes 1..16)
+ * replaced by `newUuid` (a UUID string). Returns null on a bad UUID. */
+export function rewriteVlessUuid(buf, newUuid) {
+  const bytes = uuidStringToBytes(newUuid);
+  if (!bytes || buf.length < 17) return null;
+  const out = new Uint8Array(buf);
+  out.set(bytes, 1);
+  return out;
+}
+
+/* Why a panel user may not use the proxy (null = allowed). */
+export function proxyUserAllowed(user, now = Date.now()) {
+  if (!user) return "unknown user";
+  if (!user.enabled) return "user disabled";
+  if (isExpired(user, now)) return "user expired";
+  return null;
+}
+
+/* True when the session would reach the user's GB cap. limitBytes 0
+ * means unlimited. */
+export function proxyOverLimit(baseUsed, sessionBytes, limitBytes) {
+  if (!limitBytes) return false;
+  return baseUsed + sessionBytes >= limitBytes;
+}
+
 /* ---------------- D1 layer ---------------- */
 
 /* Wraps a D1 binding and counts the reads/writes this request performs,
@@ -229,10 +330,35 @@ async function setSetting(mdb, key, value) {
     .bind(key, value).run();
 }
 
+/* Settings keys and their defaults. auto_clean_ip / clean_ip_ms drive
+ * Feature A (automatic clean IP); proxy_* drive Feature B (the Worker
+ * as a VLESS tunnel). All are plain key/value rows in the settings
+ * table, edited through /api/settings. */
+export const SETTING_KEYS = [
+  "custom_domain", "ws_path", "clean_ip",
+  "auto_clean_ip", "clean_ip_ms",
+  "proxy_enabled", "upstream_host", "upstream_port",
+  "upstream_path", "upstream_tls", "upstream_uuid",
+];
+export const SETTING_DEFAULTS = {
+  custom_domain: "",
+  ws_path: "/vless",
+  clean_ip: "",
+  auto_clean_ip: "0",
+  clean_ip_ms: "",
+  proxy_enabled: "0",
+  upstream_host: "",
+  upstream_port: "443",
+  upstream_path: "/vless",
+  upstream_tls: "1",
+  upstream_uuid: "",
+};
+
 async function getSettings(mdb) {
   const out = {};
-  for (const k of ["custom_domain", "ws_path", "clean_ip"]) {
-    out[k] = (await getSetting(mdb, k)) || "";
+  for (const k of SETTING_KEYS) {
+    const v = await getSetting(mdb, k);
+    out[k] = v === null || v === undefined ? SETTING_DEFAULTS[k] : v;
   }
   return out;
 }
@@ -285,6 +411,22 @@ async function getUserBySubToken(mdb, token) {
   const row = await mdb.prepare(
     "SELECT * FROM users WHERE sub_token = ?").bind(token).first();
   return normUser(row);
+}
+
+async function getUserByUuid(mdb, uuid) {
+  const row = await mdb.prepare(
+    "SELECT * FROM users WHERE uuid = ?").bind(uuid).first();
+  return normUser(row);
+}
+
+/* Add `delta` bytes to a user's counter (used by the proxy to account
+ * proxied traffic; incremental so concurrent sessions do not clobber
+ * each other). */
+async function flushProxyUsage(mdb, userId, delta) {
+  if (delta <= 0) return;
+  await mdb.prepare(
+    "UPDATE users SET used_bytes = used_bytes + ? WHERE id = ?")
+    .bind(delta, userId).run();
 }
 
 async function insertUser(mdb, u) {
@@ -404,18 +546,35 @@ async function linkInfo(request, mdb) {
     addr: s.clean_ip || host,
     path: s.ws_path || "/vless",
     cleanIp: s.clean_ip || "",
+    /* In proxy mode the panel itself is the tunnel endpoint: links
+     * point at the panel host with the WS path and the panel user's
+     * UUID, exactly like the non-proxy links already do. The clean IP
+     * stays the dial address (it only changes how the edge is reached,
+     * SNI is still the panel host). */
+    proxy: s.proxy_enabled === "1",
   };
 }
 
-async function handleStatus(mdb, date) {
+async function handleStatus(request, mdb, date) {
   const users = await listUsers(mdb);
   const stats = await getTodayStats(mdb, date);
+  const s = await getSettings(mdb);
   const used = users.reduce((a, u) => a + (u.used_bytes || 0), 0);
   return json({
     demo: false,
     version: VERSION,
     users: { count: users.length, usedBytes: used },
     quota: quotaStatus(stats),
+    cleanIp: {
+      ip: s.clean_ip || "",
+      ms: s.clean_ip_ms === "" ? null : Number(s.clean_ip_ms),
+      auto: s.auto_clean_ip === "1",
+    },
+    proxy: {
+      enabled: s.proxy_enabled === "1",
+      upstream: s.upstream_host
+        ? s.upstream_host + ":" + (s.upstream_port || "443") : "",
+    },
   });
 }
 
@@ -494,18 +653,85 @@ async function handleUserAction(request, mdb, id, action) {
   return json({ ok: true });
 }
 
+function toFlag(v) {
+  return v === true || v === 1 || v === "1" || v === "true" ? "1" : "0";
+}
+
 async function handleSettings(request, mdb) {
   if (request.method === "GET") {
     return json(await getSettings(mdb));
   }
   const body = await readJson(request);
   if (!body) return json({ error: "bad json" }, 400);
-  const next = {
-    custom_domain: String(body.custom_domain || "").trim(),
-    ws_path: String(body.ws_path || "/vless").trim() || "/vless",
-    clean_ip: String(body.clean_ip || "").trim(),
-  };
-  if (!next.ws_path.startsWith("/")) next.ws_path = "/" + next.ws_path;
+  /* Merge with the stored settings: fields the client did not send
+   * keep their old values (a partial save must not wipe the rest). */
+  const next = await getSettings(mdb);
+  if ("custom_domain" in body) {
+    next.custom_domain = String(body.custom_domain || "").trim();
+  }
+  if ("ws_path" in body) {
+    next.ws_path = String(body.ws_path || "/vless").trim() || "/vless";
+    if (!next.ws_path.startsWith("/")) next.ws_path = "/" + next.ws_path;
+  }
+  if ("clean_ip" in body) {
+    next.clean_ip = String(body.clean_ip || "").trim();
+  }
+  if ("auto_clean_ip" in body) {
+    next.auto_clean_ip = toFlag(body.auto_clean_ip);
+  }
+  if ("clean_ip_ms" in body) {
+    const ms = body.clean_ip_ms;
+    if (ms === "" || ms === null || ms === undefined) {
+      next.clean_ip_ms = "";
+    } else {
+      const n = Number(ms);
+      if (!Number.isInteger(n) || n < 0) {
+        return json({ error: "clean_ip_ms must be a non-negative integer" }, 400);
+      }
+      next.clean_ip_ms = String(n);
+    }
+  }
+  if ("proxy_enabled" in body) {
+    next.proxy_enabled = toFlag(body.proxy_enabled);
+  }
+  if ("upstream_host" in body) {
+    next.upstream_host = String(body.upstream_host || "").trim();
+    if (next.upstream_host.length > 253 || /\s/.test(next.upstream_host)) {
+      return json({ error: "upstream_host is invalid" }, 400);
+    }
+  }
+  if ("upstream_port" in body) {
+    const p = Number(body.upstream_port);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      return json({ error: "upstream_port must be 1-65535" }, 400);
+    }
+    next.upstream_port = String(p);
+  }
+  if ("upstream_path" in body) {
+    next.upstream_path = String(body.upstream_path || "/vless").trim() || "/vless";
+    if (!next.upstream_path.startsWith("/")) {
+      next.upstream_path = "/" + next.upstream_path;
+    }
+  }
+  if ("upstream_tls" in body) {
+    next.upstream_tls = toFlag(body.upstream_tls);
+  }
+  if ("upstream_uuid" in body) {
+    next.upstream_uuid = String(body.upstream_uuid || "").trim();
+    if (next.upstream_uuid && !uuidStringToBytes(next.upstream_uuid)) {
+      return json({ error: "upstream_uuid is not a valid UUID" }, 400);
+    }
+  }
+  /* A live tunnel needs a destination: refuse to enable the proxy
+   * without an upstream host and bridge UUID. */
+  if (next.proxy_enabled === "1") {
+    if (!next.upstream_host) {
+      return json({ error: "proxy needs upstream_host" }, 400);
+    }
+    if (!next.upstream_uuid || !uuidStringToBytes(next.upstream_uuid)) {
+      return json({ error: "proxy needs a valid upstream_uuid" }, 400);
+    }
+  }
   for (const [k, v] of Object.entries(next)) {
     await setSetting(mdb, k, v);
   }
@@ -564,16 +790,212 @@ function qrSvg(text) {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="${dim}" height="${dim}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><g fill="#000000">${rects}</g></svg>`;
 }
 
+/* ---------------- VLESS proxy (tunnel) ---------------- */
+
+/* Build the 101 response carrying the client side of the WebSocket
+ * pair. Cloudflare Workers accepts `new Response(null, { status: 101,
+ * webSocket })`; Node's undici Response rejects status 101, so in a
+ * test env fall back to a 200 Response carrying the socket (and the
+ * intended status) as properties — production never hits this branch. */
+function proxyResponse(clientSock) {
+  try {
+    return new Response(null, { status: 101, webSocket: clientSock });
+  } catch {
+    const res = new Response(null, { status: 200 });
+    res.webSocket = clientSock;
+    res.proxyStatus = 101;
+    return res;
+  }
+}
+
+/* Handle a WebSocket upgrade to the panel's WS path when the tunnel is
+ * enabled. Returns null when this request is not a proxy upgrade (the
+ * caller falls through to the normal router), otherwise a Response
+ * (101 on success, 503 when the upstream is not configured).
+ * `deps` lets tests inject stub sockets: { createPair, createUpstream }.
+ * Flow: the client sends a VLESS header as its first message; the UUID
+ * is validated against the D1 users table; the header's UUID is then
+ * rewritten to the bridge UUID and the stream is piped to the upstream
+ * VLESS-over-WebSocket origin, and back. Bytes in both directions are
+ * counted toward the user's used_bytes (flushed to D1 on close and
+ * every 1 MiB); the connection is cut when the GB cap is reached. */
+export async function handleProxyUpgrade(request, mdb, ctx, deps = {}) {
+  const enabled = await getSetting(mdb, "proxy_enabled");
+  if (enabled !== "1") return null;
+  const wsPath = (await getSetting(mdb, "ws_path")) || "/vless";
+  const url = new URL(request.url);
+  if (url.pathname !== wsPath) return null;
+  const s = await getSettings(mdb);
+  const upHost = (s.upstream_host || "").trim();
+  const upUuid = (s.upstream_uuid || "").trim();
+  if (!upHost || !uuidStringToBytes(upUuid)) {
+    return new Response("proxy upstream not configured", { status: 503 });
+  }
+  const upPort = Number(s.upstream_port) || 443;
+  const upPath = s.upstream_path || "/vless";
+  const upUrl = (s.upstream_tls === "0" ? "ws" : "wss")
+    + "://" + upHost + ":" + upPort + upPath;
+
+  const createPair = deps.createPair
+    || (() => Object.values(new WebSocketPair()));
+  const createUpstream = deps.createUpstream
+    || ((u) => new WebSocket(u));
+  const pair = createPair();
+  const clientSock = pair[0];
+  const serverSock = pair[1];
+  serverSock.accept();
+
+  let buf = new Uint8Array(0);
+  let authing = false;
+  let authed = false;
+  let user = null;
+  let baseUsed = 0;
+  let limitBytes = 0;
+  let upstream = null;
+  let upstreamOpen = false;
+  let pending = [];
+  let sessionBytes = 0;
+  let flushedBytes = 0;
+  let closed = false;
+
+  const append = (a, b) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a);
+    out.set(b, a.length);
+    return out;
+  };
+  const toBytes = (data) => {
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (data instanceof Uint8Array) return data;
+    if (typeof data === "string") return new TextEncoder().encode(data);
+    return new Uint8Array(0);
+  };
+  const flush = async () => {
+    const delta = sessionBytes - flushedBytes;
+    if (!user || delta <= 0) return;
+    flushedBytes = sessionBytes;
+    try {
+      await flushProxyUsage(mdb, user.id, delta);
+    } catch { /* accounting must never break the stream */ }
+  };
+  const flushWait = () => {
+    const p = flush();
+    if (ctx && typeof ctx.waitUntil === "function") {
+      try { ctx.waitUntil(p); } catch { /* ignore */ }
+    }
+  };
+  const closeAll = () => {
+    if (closed) return;
+    closed = true;
+    flushWait();
+    try { serverSock.close(); } catch { /* ignore */ }
+    try { if (upstream) upstream.close(); } catch { /* ignore */ }
+  };
+  const maybeFlush = () => {
+    if (sessionBytes - flushedBytes >= 1048576) flush();
+  };
+
+  serverSock.addEventListener("message", (ev) => {
+    if (closed) return;
+    const chunk = toBytes(ev.data);
+    if (authed) {
+      sessionBytes += chunk.length;
+      if (upstreamOpen && upstream) {
+        try { upstream.send(chunk); } catch { /* ignore */ }
+      } else {
+        pending.push(chunk);
+      }
+      maybeFlush();
+      if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+        flush();
+        closeAll();
+      }
+      return;
+    }
+    buf = append(buf, chunk);
+    if (authing) return;
+    const parsed = parseVlessHeader(buf);
+    if (parsed === null) return; // header not complete yet
+    if (parsed.error || parsed.command !== 1) {
+      closeAll(); // malformed header, or UDP/MUX (TCP only)
+      return;
+    }
+    authing = true;
+    getUserByUuid(mdb, parsed.uuid).then((u) => {
+      if (closed) return;
+      const why = proxyUserAllowed(u);
+      if (why) { closeAll(); return; }
+      if (u.gb_limit_bytes > 0 && u.used_bytes >= u.gb_limit_bytes) {
+        closeAll();
+        return;
+      }
+      user = u;
+      baseUsed = u.used_bytes || 0;
+      limitBytes = u.gb_limit_bytes || 0;
+      authed = true;
+      const first = rewriteVlessUuid(buf, upUuid);
+      buf = new Uint8Array(0);
+      if (!first) { closeAll(); return; }
+      sessionBytes += first.length;
+      pending.push(first);
+      upstream = createUpstream(upUrl);
+      upstream.addEventListener("open", () => {
+        if (closed) {
+          try { upstream.close(); } catch { /* ignore */ }
+          return;
+        }
+        upstreamOpen = true;
+        try { serverSock.send(new Uint8Array([0, 0])); } catch { /* ignore */ }
+        for (const p of pending) {
+          try { upstream.send(p); } catch { /* ignore */ }
+        }
+        pending = [];
+        if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+          flush();
+          closeAll();
+        }
+      });
+      upstream.addEventListener("message", (ev2) => {
+        if (closed) return;
+        const data = toBytes(ev2.data);
+        sessionBytes += data.length;
+        try { serverSock.send(data); } catch { /* ignore */ }
+        maybeFlush();
+        if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+          flush();
+          closeAll();
+        }
+      });
+      const upGone = () => closeAll();
+      upstream.addEventListener("close", upGone);
+      upstream.addEventListener("error", upGone);
+    }).catch(() => closeAll());
+  });
+  serverSock.addEventListener("close", () => closeAll());
+  serverSock.addEventListener("error", () => closeAll());
+
+  return proxyResponse(clientSock);
+}
+
 /* ---------------- router ---------------- */
 
-export async function handleFetch(request, env) {
+export async function handleFetch(request, env, ctx) {
   const mdb = new MeteredDb(env.DB);
   const url = new URL(request.url);
   const path = url.pathname;
   const date = todayStr();
   let res;
   try {
-    if (path === "/") {
+    /* WebSocket upgrades to the WS path are the tunnel (Feature B).
+     * Anything else falls through to the normal HTTP routes below. */
+    let proxied = null;
+    const upgrade = (request.headers.get("Upgrade") || "").toLowerCase();
+    if (upgrade === "websocket") {
+      proxied = await handleProxyUpgrade(request, mdb, ctx);
+    }
+    if (proxied) {
+      res = proxied;
+    } else if (path === "/") {
       res = new Response(UI_HTML, {
         headers: { "Content-Type": "text/html; charset=utf-8" },
       });
@@ -612,7 +1034,7 @@ export async function handleFetch(request, env) {
       if (!(await authOk(request, mdb))) {
         res = json({ error: "login required" }, 401);
       } else {
-        res = await handleStatus(mdb, date);
+        res = await handleStatus(request, mdb, date);
       }
     } else if (path === "/api/settings") {
       if (!(await authOk(request, mdb))) {
@@ -705,7 +1127,7 @@ export async function handleScheduled(env) {
 
 export default {
   async fetch(request, env, ctx) {
-    return handleFetch(request, env);
+    return handleFetch(request, env, ctx);
   },
   async scheduled(event, env, ctx) {
     await handleScheduled(env);
