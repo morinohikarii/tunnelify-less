@@ -19,6 +19,14 @@ import worker, {
   isExpired,
   subUserinfo,
   b64urlEncode,
+  parseVlessHeader,
+  rewriteVlessUuid,
+  uuidBytesToString,
+  uuidStringToBytes,
+  proxyUserAllowed,
+  proxyOverLimit,
+  handleProxyUpgrade,
+  MeteredDb,
   FREE_LIMITS,
 } from "./worker.js";
 
@@ -77,6 +85,9 @@ class FakeD1 {
     if (sql === "SELECT * FROM users WHERE sub_token = ?") {
       return this._findUser((u) => u.sub_token === a[0]);
     }
+    if (sql === "SELECT * FROM users WHERE uuid = ?") {
+      return this._findUser((u) => u.uuid === a[0]);
+    }
     throw new Error("FakeD1: unsupported SELECT: " + sql);
   }
   execAll(sql) {
@@ -124,6 +135,11 @@ class FakeD1 {
     if (sql === "UPDATE users SET used_bytes = 0 WHERE id = ?") {
       const u = this.users.get(a[0]);
       if (u) u.used_bytes = 0;
+      return { success: true, meta: { changes: u ? 1 : 0 } };
+    }
+    if (sql === "UPDATE users SET used_bytes = used_bytes + ? WHERE id = ?") {
+      const u = this.users.get(a[1]);
+      if (u) u.used_bytes += a[0];
       return { success: true, meta: { changes: u ? 1 : 0 } };
     }
     if (sql === "UPDATE users SET enabled = 0 WHERE expiry_ms < ? AND enabled = 1") {
@@ -451,12 +467,15 @@ test("status shows quota counters growing", async () => {
   assert.equal(st.status, 200);
   const j = await jsonBody(st);
   assert.equal(j.demo, false);
-  assert.equal(j.version, "0.2.0");
+  assert.equal(j.version, "0.3.0");
   assert.ok(j.quota.requests > 0, "requests were counted");
   assert.equal(j.quota.requestsPct, Math.round((100 * j.quota.requests) / 100000));
   assert.ok(j.quota.d1Reads > 0);
   assert.ok(j.quota.d1Writes > 0);
   assert.deepEqual(j.quota.warnings, []);
+  // Feature A/B status: clean IP + tunnel info ride along.
+  assert.deepEqual(j.cleanIp, { ip: "", ms: null, auto: false });
+  assert.deepEqual(j.proxy, { enabled: false, upstream: "" });
 });
 
 test("QR endpoint returns an SVG with a finder pattern", async () => {
@@ -486,4 +505,530 @@ test("scheduled() disables expired users and rolls the day", async () => {
   const list = await jsonBody(await call(env, req("/api/users", { cookie })));
   assert.equal(list.users[0].enabled, false);
   assert.equal(list.users[0].expired, true);
+});
+
+/* ---------------- Feature A: automatic clean IP ---------------- */
+
+test("settings: auto clean ip + proxy settings round-trip and validation", async () => {
+  const { env, cookie } = await setupAuthed();
+  // auto clean IP fields round-trip
+  const saved = await call(env, req("/api/settings", {
+    method: "POST",
+    body: { auto_clean_ip: "1", clean_ip: "104.16.0.1", clean_ip_ms: 123 },
+    cookie,
+  }));
+  assert.equal(saved.status, 200);
+  const got = await jsonBody(await call(env, req("/api/settings", { cookie })));
+  assert.equal(got.auto_clean_ip, "1");
+  assert.equal(got.clean_ip, "104.16.0.1");
+  assert.equal(got.clean_ip_ms, "123");
+  assert.equal(got.proxy_enabled, "0", "defaults are present");
+  assert.equal(got.upstream_tls, "1", "upstream TLS defaults on");
+  // a partial save keeps the fields it did not send
+  const partial = await call(env, req("/api/settings", {
+    method: "POST", body: { custom_domain: "panel.example.com" }, cookie,
+  }));
+  assert.equal(partial.status, 200);
+  const got2 = await jsonBody(await call(env, req("/api/settings", { cookie })));
+  assert.equal(got2.auto_clean_ip, "1");
+  assert.equal(got2.clean_ip, "104.16.0.1");
+  assert.equal(got2.custom_domain, "panel.example.com");
+  // bad clean_ip_ms rejected
+  const badMs = await call(env, req("/api/settings", {
+    method: "POST", body: { clean_ip_ms: -5 }, cookie,
+  }));
+  assert.equal(badMs.status, 400);
+  // proxy: enabling without an upstream is refused
+  const bad1 = await call(env, req("/api/settings", {
+    method: "POST", body: { proxy_enabled: "1" }, cookie,
+  }));
+  assert.equal(bad1.status, 400);
+  // a bad bridge UUID is refused
+  const bad2 = await call(env, req("/api/settings", {
+    method: "POST",
+    body: { proxy_enabled: "1", upstream_host: "up.example.com", upstream_uuid: "not-a-uuid" },
+    cookie,
+  }));
+  assert.equal(bad2.status, 400);
+  // a bad port is refused
+  const bad3 = await call(env, req("/api/settings", {
+    method: "POST", body: { upstream_port: 70000 }, cookie,
+  }));
+  assert.equal(bad3.status, 400);
+  // a valid proxy config saves
+  const ok = await call(env, req("/api/settings", {
+    method: "POST",
+    body: {
+      proxy_enabled: "1", upstream_host: "up.example.com",
+      upstream_port: 8443, upstream_path: "/go", upstream_tls: "0",
+      upstream_uuid: "33333333-4444-5555-6666-777777777777",
+    },
+    cookie,
+  }));
+  assert.equal(ok.status, 200);
+  const got3 = await jsonBody(await call(env, req("/api/settings", { cookie })));
+  assert.equal(got3.proxy_enabled, "1");
+  assert.equal(got3.upstream_host, "up.example.com");
+  assert.equal(got3.upstream_port, "8443");
+  assert.equal(got3.upstream_path, "/go");
+  assert.equal(got3.upstream_tls, "0");
+  assert.equal(got3.upstream_uuid, "33333333-4444-5555-6666-777777777777");
+  // status reports the clean-IP + tunnel state
+  const st = await jsonBody(await call(env, req("/api/status", { cookie })));
+  assert.deepEqual(st.cleanIp, { ip: "104.16.0.1", ms: 123, auto: true });
+  assert.deepEqual(st.proxy, { enabled: true, upstream: "up.example.com:8443" });
+});
+
+/* ---------------- Feature B: VLESS proxy (tunnel) ---------------- */
+
+const PROXY_USER_UUID = "22222222-3333-4444-5555-666666666666";
+const BRIDGE_UUID = "33333333-4444-5555-6666-777777777777";
+
+function vlessHeader(uuidStr, { command = 1, address = "example.com", port = 443, payload = "" } = {}) {
+  const uuidBytes = Buffer.from(uuidStr.replace(/-/g, ""), "hex");
+  const addr = Buffer.from(address, "utf8");
+  const head = Buffer.alloc(1 + 16 + 1 + 1 + 2 + 1 + 1 + addr.length);
+  let o = 0;
+  head[o++] = 0; // version
+  uuidBytes.copy(head, o); o += 16;
+  head[o++] = 0; // addon length
+  head[o++] = command;
+  head.writeUInt16BE(port, o); o += 2;
+  head[o++] = 2; // domain
+  head[o++] = addr.length;
+  addr.copy(head, o); o += addr.length;
+  return Buffer.concat([head, Buffer.from(payload, "utf8")]);
+}
+
+test("vless header parse: domain/ipv4/ipv6, incomplete, bad version", () => {
+  const buf = vlessHeader(PROXY_USER_UUID, { payload: "hello" });
+  const p = parseVlessHeader(new Uint8Array(buf));
+  assert.equal(p.error, undefined);
+  assert.equal(p.version, 0);
+  assert.equal(p.uuid, PROXY_USER_UUID);
+  assert.equal(p.command, 1);
+  assert.equal(p.port, 443);
+  assert.equal(p.atype, 2);
+  assert.equal(p.address, "example.com");
+  assert.equal(p.headerLen, buf.length - 5);
+  assert.equal(Buffer.from(p.payload).toString(), "hello");
+
+  // IPv4 address type, built manually (the helper above uses domain)
+  const head4 = Buffer.alloc(1 + 16 + 1 + 1 + 2 + 1 + 4);
+  let o = 0;
+  head4[o++] = 0;
+  Buffer.from(PROXY_USER_UUID.replace(/-/g, ""), "hex").copy(head4, o); o += 16;
+  head4[o++] = 0;
+  head4[o++] = 1;
+  head4.writeUInt16BE(8443, o); o += 2;
+  head4[o++] = 1;
+  Buffer.from([1, 2, 3, 4]).copy(head4, o); o += 4;
+  const p4 = parseVlessHeader(new Uint8Array(Buffer.concat([head4, Buffer.from("data")])));
+  assert.equal(p4.atype, 1);
+  assert.equal(p4.address, "1.2.3.4");
+  assert.equal(p4.port, 8443);
+  assert.equal(Buffer.from(p4.payload).toString(), "data");
+
+  // incomplete header -> null (caller waits for more bytes)
+  assert.equal(parseVlessHeader(new Uint8Array(buf.subarray(0, 10))), null);
+  assert.equal(parseVlessHeader(new Uint8Array(0)), null);
+  // bad version -> error
+  const bad = Buffer.from(buf);
+  bad[0] = 1;
+  assert.ok(parseVlessHeader(new Uint8Array(bad)).error);
+  // UDP command parses (the proxy itself rejects it)
+  assert.equal(parseVlessHeader(new Uint8Array(vlessHeader(PROXY_USER_UUID, { command: 2 }))).command, 2);
+});
+
+test("uuid conversions round-trip; rewrite replaces only the UUID", () => {
+  const bytes = uuidStringToBytes(PROXY_USER_UUID);
+  assert.equal(bytes.length, 16);
+  assert.equal(uuidBytesToString(bytes), PROXY_USER_UUID);
+  assert.equal(uuidStringToBytes("not-a-uuid"), null);
+  assert.equal(uuidStringToBytes(""), null);
+  const buf = vlessHeader(PROXY_USER_UUID, { payload: "hello" });
+  const out = rewriteVlessUuid(new Uint8Array(buf), BRIDGE_UUID);
+  assert.ok(out);
+  assert.equal(uuidBytesToString(out.slice(1, 17)), BRIDGE_UUID);
+  // everything after the UUID is untouched
+  assert.deepEqual(Buffer.from(out.slice(17)), Buffer.from(buf.slice(17)));
+  assert.equal(rewriteVlessUuid(new Uint8Array(buf), "bad"), null);
+});
+
+test("proxyUserAllowed + proxyOverLimit", () => {
+  const now = Date.now();
+  assert.equal(proxyUserAllowed(null), "unknown user");
+  assert.equal(proxyUserAllowed({ enabled: 0, expiry_ms: now + 1000 }), "user disabled");
+  assert.equal(proxyUserAllowed({ enabled: 1, expiry_ms: now - 1000 }), "user expired");
+  assert.equal(proxyUserAllowed({ enabled: 1, expiry_ms: now + 1000 }), null);
+  assert.equal(proxyOverLimit(0, 100, 0), false, "0 limit = unlimited");
+  assert.equal(proxyOverLimit(90, 9, 100), false);
+  assert.equal(proxyOverLimit(90, 10, 100), true);
+  assert.equal(proxyOverLimit(100, 0, 100), true, "already at the cap");
+});
+
+test("vless links in proxy mode point at the panel host with the user UUID", async () => {
+  const { env, cookie } = await setupAuthed();
+  await call(env, req("/api/settings", {
+    method: "POST",
+    body: {
+      proxy_enabled: "1", upstream_host: "up.example.com",
+      upstream_uuid: BRIDGE_UUID, custom_domain: "panel.example.com",
+      clean_ip: "104.16.0.1",
+    },
+    cookie,
+  }));
+  const created = await call(env, req("/api/users", {
+    method: "POST",
+    body: { email: "px@example", protocol: "vless", gb: 5, days: 30 },
+    cookie,
+  }));
+  const user = (await jsonBody(created)).user;
+  assert.ok(user.link.startsWith("vless://" + user.uuid + "@104.16.0.1:443"));
+  assert.ok(user.link.includes("sni=panel.example.com"), "SNI is the panel host");
+  assert.ok(user.link.includes("type=ws&path=%2Fvless"), "WS path is the panel path");
+  // the subscription carries the same panel link
+  const sub = await call(env, req("/sub/" + user.sub_token));
+  assert.equal(sub.status, 200);
+  assert.equal(Buffer.from(await sub.text(), "base64").toString(), user.link + "\n");
+});
+
+/* --- proxy routing through the normal fetch handler --- */
+
+function wsReq(path) {
+  return new Request("https://panel.test" + path, {
+    headers: { Upgrade: "websocket" },
+  });
+}
+
+test("proxy routing: disabled -> 404, enabled without upstream -> 503, wrong path -> 404", async () => {
+  const { env } = await setupAuthed();
+  // tunnel off: a WS upgrade to /vless is just a 404
+  assert.equal((await call(env, wsReq("/vless"))).status, 404);
+  // tunnel on but no upstream configured
+  env.DB.settings.set("proxy_enabled", "1");
+  assert.equal((await call(env, wsReq("/vless"))).status, 503);
+  // tunnel on, wrong path
+  env.DB.settings.set("upstream_host", "up.example.com");
+  env.DB.settings.set("upstream_uuid", BRIDGE_UUID);
+  assert.equal((await call(env, wsReq("/other"))).status, 404);
+  // plain HTTP (no Upgrade) to /vless is still a 404
+  assert.equal((await call(env, req("/vless"))).status, 404);
+});
+
+/* --- full proxy flow with stub sockets --- */
+
+class StubSocket {
+  constructor() {
+    this.listeners = {};
+    this.sent = [];
+    this.closed = false;
+    this.accepted = false;
+    this.peer = null;
+    this.url = "";
+  }
+  addEventListener(type, fn) {
+    (this.listeners[type] ||= []).push(fn);
+  }
+  _emit(type, data) {
+    for (const fn of this.listeners[type] || []) {
+      fn(data === undefined ? {} : { data });
+    }
+  }
+  send(data) {
+    this.sent.push(data);
+    if (this.peer) this.peer._emit("message", data);
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this._emit("close");
+    if (this.peer) this.peer._emit("close");
+  }
+  accept() { this.accepted = true; }
+  open() { this._emit("open"); }
+}
+
+function stubPair() {
+  const client = new StubSocket();
+  const server = new StubSocket();
+  client.peer = server;
+  return [client, server];
+}
+
+const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+
+function proxyEnv(overUser = {}) {
+  const env = freshEnv();
+  const user = {
+    id: "u-proxy", email: "proxy@example", uuid: PROXY_USER_UUID,
+    protocol: "vless", gb_limit_bytes: 10 * 1073741824, used_bytes: 0,
+    expiry_ms: Date.now() + 86400000, enabled: 1,
+    created_ms: Date.now(), sub_token: "aabbccddeeff0011",
+    ...overUser,
+  };
+  env.DB.users.set(user.id, user);
+  env.DB.settings.set("proxy_enabled", "1");
+  env.DB.settings.set("upstream_host", "up.example.com");
+  env.DB.settings.set("upstream_port", "443");
+  env.DB.settings.set("upstream_path", "/vless");
+  env.DB.settings.set("upstream_tls", "1");
+  env.DB.settings.set("upstream_uuid", BRIDGE_UUID);
+  return { env, user };
+}
+
+function proxyDeps() {
+  let upstreamSock = null;
+  let upstreamUrl = "";
+  return {
+    get upstreamSock() { return upstreamSock; },
+    get upstreamUrl() { return upstreamUrl; },
+    createPair: stubPair,
+    createUpstream: (u) => {
+      upstreamUrl = u;
+      upstreamSock = new StubSocket();
+      upstreamSock.url = u;
+      return upstreamSock;
+    },
+  };
+}
+
+test("proxy e2e with stubs (real): auth, UUID rewrite, echo, byte counting", async () => {
+  const { env, user } = proxyEnv();
+  const deps = proxyDeps();
+  // handleProxyUpgrade expects the MeteredDb the router builds.
+  const mdb = new MeteredDb(env.DB);
+  const res = await handleProxyUpgrade(wsReq("/vless"), mdb, {}, deps);
+  assert.equal(res.proxyStatus, 101, "Node cannot build a real 101 Response; the socket rides along");
+  assert.ok(res.webSocket, "client socket is attached");
+  const client = res.webSocket;
+  const server = client.peer;
+  assert.ok(server.accepted, "server side accepted");
+
+  const first = vlessHeader(PROXY_USER_UUID, { payload: "hello" });
+  client.send(first);
+  await tick();
+  assert.ok(deps.upstreamSock, "upstream socket created after auth");
+  assert.equal(deps.upstreamUrl, "wss://up.example.com:443/vless");
+  assert.equal(deps.upstreamSock.sent.length, 0, "nothing forwarded before upstream opens");
+
+  deps.upstreamSock.open();
+  await tick();
+  // the 2-byte VLESS response header reaches the client
+  assert.ok(server.sent.some((b) => Buffer.from(b).equals(Buffer.from([0, 0]))),
+    "client got the 2-byte VLESS response");
+  // the first message reached the upstream with the BRIDGE uuid
+  assert.equal(deps.upstreamSock.sent.length, 1);
+  const forwarded = Buffer.from(deps.upstreamSock.sent[0]);
+  assert.equal(uuidBytesToString(forwarded.subarray(1, 17)), BRIDGE_UUID);
+  assert.deepEqual(forwarded.subarray(17), Buffer.from(first.subarray(17)));
+
+  // upstream -> client
+  deps.upstreamSock._emit("message", Buffer.from("world"));
+  await tick();
+  assert.ok(server.sent.some((b) => Buffer.from(b).toString() === "world"),
+    "upstream data reached the client");
+
+  // client -> upstream after open
+  client.send(Buffer.from("more data"));
+  await tick();
+  assert.ok(deps.upstreamSock.sent.some((b) => Buffer.from(b).toString() === "more data"));
+
+  // close flushes the byte count: 39 (header+hello) + 9 (more data) + 5 (world)
+  client.close();
+  await tick(30);
+  assert.equal(env.DB.users.get(user.id).used_bytes, 39 + 9 + 5);
+  assert.ok(deps.upstreamSock.closed, "upstream closed with the client");
+});
+
+test("proxy rejects unknown UUID, disabled user, expired user, UDP command", async () => {
+  async function attempt(overUser, headerOpts, headerUuid) {
+    const { env } = proxyEnv(overUser);
+    const deps = proxyDeps();
+    const mdb = new MeteredDb(env.DB);
+    const res = await handleProxyUpgrade(wsReq("/vless"), mdb, {}, deps);
+    const client = res.webSocket;
+    const server = client.peer;
+    client.send(vlessHeader(headerUuid || PROXY_USER_UUID, headerOpts));
+    await tick(30);
+    return { deps, server, env };
+  }
+  // unknown UUID: the header UUID is not any panel user's UUID
+  let r = await attempt({}, {}, "99999999-8888-7777-6666-555555555555");
+  assert.equal(r.deps.upstreamSock, null, "no upstream for an unknown UUID");
+  assert.ok(r.server.closed, "connection closed");
+  // disabled user
+  r = await attempt({ enabled: 0 });
+  assert.equal(r.deps.upstreamSock, null);
+  assert.ok(r.server.closed);
+  // expired user
+  r = await attempt({ expiry_ms: Date.now() - 1000 });
+  assert.equal(r.deps.upstreamSock, null);
+  assert.ok(r.server.closed);
+  // UDP command (parses, but the proxy only speaks TCP)
+  r = await attempt({}, { command: 2 });
+  assert.equal(r.deps.upstreamSock, null);
+  assert.ok(r.server.closed);
+});
+
+test("proxy cuts off at the GB cap and counts the bytes", async () => {
+  const { env, user } = proxyEnv({ gb_limit_bytes: 30, used_bytes: 0 });
+  const deps = proxyDeps();
+  const mdb = new MeteredDb(env.DB);
+  const res = await handleProxyUpgrade(wsReq("/vless"), mdb, {}, deps);
+  const client = res.webSocket;
+  const server = client.peer;
+  client.send(vlessHeader(PROXY_USER_UUID, { payload: "hello" })); // 39 bytes > 30 cap
+  await tick();
+  deps.upstreamSock.open();
+  await tick(30);
+  assert.ok(server.closed, "connection cut when the cap is reached");
+  assert.ok(env.DB.users.get(user.id).used_bytes > 0, "bytes were still counted");
+});
+
+/* ---------------- UI: new Feature A/B markers ---------------- */
+
+test("UI contains the auto-clean-IP and tunnel controls", async () => {
+  const env = freshEnv();
+  const home = await call(env, req("/"));
+  const html = await home.text();
+  // Feature A: dashboard clean-IP card + scanner pick-best + settings toggle
+  assert.match(html, /id="dashCleanIp"/);
+  assert.match(html, /id="dashCleanMs"/);
+  assert.match(html, /id="autoCleanBox"/);
+  assert.match(html, /id="pickBestBtn"/);
+  assert.match(html, /id="sAutoClean"/);
+  assert.match(html, /id="sCleanMs"/);
+  assert.match(html, /pickBestCleanIp/);
+  assert.match(html, /runAutoCleanCheck/);
+  // Feature B: tunnel section in settings + dashboard indicator
+  assert.match(html, /id="dashProxy"/);
+  assert.match(html, /id="pEnabled"/);
+  assert.match(html, /id="pHost"/);
+  assert.match(html, /id="pPort"/);
+  assert.match(html, /id="pPath"/);
+  assert.match(html, /id="pTls"/);
+  assert.match(html, /id="pUuid"/);
+  assert.match(html, /id="saveProxyBtn"/);
+  // both languages carry the new strings
+  assert.match(html, /tunnelOn/);
+  assert.match(html, /pickedBest/);
+});
+
+/* ---------------- UI smoke: script runs against a stub DOM ---------------- */
+
+test("UI script runs: dashboard fills clean-IP + tunnel, settings fill, pick-best", async () => {
+  const env = freshEnv();
+  const html = await (await call(env, req("/"))).text();
+  const script = html.match(/<script>\n([\s\S]*?)<\/script>/)[1];
+  assert.ok(script, "inline script present");
+
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id,
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      checked: false,
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, f) {
+          if (f === undefined) { classes.has(c) ? classes.delete(c) : classes.add(c); }
+          else if (f) classes.add(c); else classes.delete(c);
+        },
+        contains(c) { return classes.has(c); },
+      },
+      addEventListener() {},
+      set onclick(fn) { this._onclick = fn; },
+      get onclick() { return this._onclick; },
+    };
+  }
+  const els = {};
+  const documentStub = {
+    getElementById(id) { return (els[id] ||= makeEl(id)); },
+    querySelectorAll() { return []; },
+    createElement() { return makeEl("x"); },
+    documentElement: { lang: "fa", dir: "rtl" },
+    body: { appendChild() {}, removeChild() {} },
+  };
+  // the scanner box starts hidden in the real HTML
+  els.autoCleanBox = makeEl("autoCleanBox");
+  els.autoCleanBox.classList.add("hidden");
+
+  const settingsBody = {
+    custom_domain: "panel.example.com", ws_path: "/vless",
+    clean_ip: "104.16.0.1", auto_clean_ip: "1", clean_ip_ms: "42",
+    proxy_enabled: "1", upstream_host: "up.example.com",
+    upstream_port: "443", upstream_path: "/vless", upstream_tls: "1",
+    upstream_uuid: BRIDGE_UUID,
+  };
+  async function fetchStub(url) {
+    const path = String(url).split("?")[0];
+    const bodies = {
+      "/api/config-public": { setupNeeded: false, version: "0.3.0" },
+      "/api/me": { authed: true, setupNeeded: false },
+      "/api/status": {
+        quota: { requests: 10, requestsLimit: 100000, requestsPct: 0,
+          d1Reads: 5, d1ReadsLimit: 5000000, d1ReadsPct: 0,
+          d1Writes: 2, d1WritesLimit: 100000, d1WritesPct: 0, warnings: [] },
+        users: { count: 3, usedBytes: 1234 },
+        cleanIp: { ip: "104.16.0.1", ms: 42, auto: false },
+        proxy: { enabled: true, upstream: "up.example.com:443" },
+      },
+      "/api/settings": settingsBody,
+    };
+    return { status: 200, json: async () => bodies[path] || {} };
+  }
+
+  const fns = new Function("document", "fetch", "performance", "location",
+    "navigator", "setTimeout", "clearTimeout",
+    script + "\n;return {refreshAutoCleanBox: refreshAutoCleanBox,"
+    + "pickBestCleanIp: pickBestCleanIp, loadSettings: loadSettings,"
+    + "loadDash: loadDash, testIpLatency: testIpLatency};")(
+    documentStub, fetchStub, performance,
+    { origin: "https://panel.test" }, {},
+    setTimeout, clearTimeout);
+  await tick(30); // let boot() -> loadDash() finish
+
+  // dashboard filled from /api/status (auto=false here, so no background run)
+  assert.equal(String(els.dashUsers.textContent), "3");
+  assert.equal(els.dashCleanIp.textContent, "104.16.0.1");
+  assert.match(els.dashCleanMs.textContent, /42 ms/);
+  assert.match(els.dashProxy.textContent, /up\.example\.com:443/);
+  assert.ok(els.autoCleanBox.classList.contains("hidden"),
+    "pick-best box stays hidden while auto mode is off");
+
+  // toggling the auto box works
+  fns.refreshAutoCleanBox(true);
+  assert.ok(!els.autoCleanBox.classList.contains("hidden"));
+  fns.refreshAutoCleanBox(false);
+  assert.ok(els.autoCleanBox.classList.contains("hidden"));
+
+  // settings fill (including the new tunnel fields)
+  fns.loadSettings();
+  await tick(30);
+  assert.equal(els.sDomain.value, "panel.example.com");
+  assert.equal(els.sClean.value, "104.16.0.1");
+  assert.equal(els.sAutoClean.checked, true);
+  assert.match(els.sCleanMs.textContent, /42/);
+  assert.equal(els.pEnabled.checked, true);
+  assert.equal(els.pHost.value, "up.example.com");
+  assert.equal(els.pPort.value, "443");
+  assert.equal(els.pPath.value, "/vless");
+  assert.equal(els.pTls.checked, true);
+  assert.equal(els.pUuid.value, BRIDGE_UUID);
+  assert.ok(!els.autoCleanBox.classList.contains("hidden"),
+    "settings with auto on shows the pick-best box");
+
+  // pick-best mechanics: stub fetch resolves instantly, so the first
+  // candidate wins; the point is the flow runs and returns an IP + ms.
+  const best = await fns.pickBestCleanIp();
+  assert.ok(best && typeof best.ip === "string" && typeof best.ms === "number");
+  assert.ok(best.ms >= 0);
+  const one = await fns.testIpLatency("104.16.0.1");
+  assert.ok(typeof one === "number" && one >= 0);
 });
