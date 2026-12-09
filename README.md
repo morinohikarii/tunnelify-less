@@ -123,6 +123,13 @@ delete), plus QR output and the scheduled expiry job.
 - **Changeable admin password** from Settings.
 - **Documented limits** instead of hidden ceilings.
 
+### Donate
+
+If this panel helped you, you can support the author:
+
+- **TRON (TRX / USDT-TRC20):** `TFpP1DWfTKLVjNRLkz8hQGaNUp7XRPuk9g`
+- **TON:** `UQAvj384oQ59SNXKJcS204zKLzqle-n4W5sWbmZ7Ujsm1XC1`
+
 ### Layout
 
 ```
@@ -249,6 +256,13 @@ Clash YAML و Sing-box JSON، محاسبات سهمیه، رد ورودی‌ها
 - **نگهبان مصرف D1** با هشدار قابل‌مشاهده قبل از رسیدن به سقف.
 - **پسورد ادمین قابل تغییر** از تنظیمات.
 - **محدودیت‌های مستند** به‌جای سقف‌های پنهان.
+
+### دونیت
+
+اگه این پنل بهت کمک کرد، می‌تونی از سازنده‌اش حمایت کنی:
+
+- **ترون (TRX / USDT-TRC20):** `TFpP1DWfTKLVjNRLkz8hQGaNUp7XRPuk9g`
+- **تون (TON):** `UQAvj384oQ59SNXKJcS204zKLzqle-n4W5sWbmZ7Ujsm1XC1`
 
 ### ساختار
 
