@@ -296,6 +296,20 @@ test("UI loads and setup is required on first run", async () => {
   assert.match(html, /id="bootErr"/);
   assert.match(html, /id="bootRetry"/);
   assert.match(html, /error:"network"/);
+  // ZEUS-style dashboard: header icon nav, big-number stat cards,
+  // usage-bar CSS for the users table.
+  assert.match(html, /id="topNav"/);
+  assert.match(html, /id="statCards"/);
+  assert.match(html, /id="dashUsers"/);
+  assert.match(html, /id="dashTraffic"/);
+  assert.match(html, /id="quotaCards"/);
+  assert.match(html, /bar slim/);
+  assert.match(html, /button\.mini/);
+  // the inline <script> must be valid JS: a syntax error would silently
+  // blank the whole panel (no boot, no screens ever render).
+  const script = html.match(/<script>\n([\s\S]*?)<\/script>/);
+  assert.ok(script, "inline script present");
+  assert.doesNotThrow(() => new Function(script[1]));
   const pub = await call(env, req("/api/config-public"));
   assert.equal((await jsonBody(pub)).setupNeeded, true);
   const me = await call(env, req("/api/me"));
