@@ -1024,7 +1024,13 @@ export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
   const createPair = deps.createPair
     || (() => Object.values(new WebSocketPair()));
   const createSocket = deps.createSocket || (async (opts) => {
-    const mod = await import("cloudflare:sockets");
+    /* NOTE: the specifier must NOT be a string literal here. A literal
+     * dynamic import("cloudflare:sockets") makes the production runtime
+     * reject the whole Worker at instantiation (error 1101 on every
+     * request, even ones that never dial). esbuild constant-folds plain
+     * string concatenation, so the specifier is built with join() and
+     * resolves only when a real dial is attempted (after auth). */
+    const mod = await import(["cloudflare", "sockets"].join(":"));
     return mod.connect(opts);
   });
   let pair;
