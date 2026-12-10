@@ -38,6 +38,13 @@ A free, open-source VPN panel that runs entirely on Cloudflare's free tier:
   port 443), with QR codes (server-side SVG, Nayuki generator, MIT).
   A custom domain and a clean Cloudflare IP can be set in Settings —
   the clean IP becomes the link address while SNI stays your domain.
+- **Direct mode (v0.4.0, on by default):** the Worker itself is the
+  VLESS endpoint — no server of your own is needed. The client connects
+  to this panel host; the Worker checks the UUID against D1, dials the
+  requested address with Cloudflare TCP sockets and pipes the traffic,
+  counting bytes toward the user's cap. TCP only (no UDP/MUX); the
+  internet sees a Cloudflare edge IP. If you also enable the tunnel
+  with an upstream VLESS+WebSocket origin, the tunnel takes priority.
 - **Subscription:** `GET /sub/{token}` returns a base64 list of the user's
   configs; `?format=clash` returns Clash YAML, `?format=singbox` returns
   Sing-box JSON. Includes the `Subscription-Userinfo` header
@@ -233,6 +240,10 @@ Clash YAML و Sing-box JSON، محاسبات سهمیه، رد ورودی‌ها
 - **TCP خام / VLESS-Reality نداره:** ورکرها نمی‌تونن TCP خام پروکسی کنن،
   پس کانفیگ‌ها WebSocket + TLS روی پورت 443 هستن (روش استاندارد Cloudflare)،
   نه Reality. اگه Reality می‌خوای، از پنل پایتون روی VPS استفاده کن.
+- **حالت مستقیم (جدید در 0.4.0، پیش‌فرض روشن):** خودِ ورکر سرور VLESS است
+  و هیچ VPSای لازم نیست — ولی فقط TCP کار می‌کنه (UDP نه) و آی‌پی‌ای که
+  سایت‌ها می‌بینن آی‌پی کلادفلره. اگه تانل رو هم روشن کنی و سرور اصلی بدی،
+  تانل اولویت داره.
 - **سقف‌های پلن رایگان:** ۱۰۰ هزار درخواست در روز، D1 ‏۵ میلیون خواندن /
   ۱۰۰ هزار نوشتن در روز. داشبورد بالای ۸۰٪ هشدار می‌ده، ولی این شمارنده‌ها
   حساب خود ورکره — داشبورد Cloudflare مرجع نهاییه.
