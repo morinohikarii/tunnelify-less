@@ -1281,7 +1281,12 @@ export async function handleFetch(request, env, ctx) {
       res = proxied;
     } else if (path === "/") {
       res = new Response(UI_HTML, {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          /* The page carries the app JS; never let a phone serve a stale
+           * copy after a fix ships. */
+          "Cache-Control": "no-store",
+        },
       });
     } else if (path === "/api/config-public") {
       res = json({
