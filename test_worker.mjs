@@ -467,7 +467,7 @@ test("status shows quota counters growing", async () => {
   assert.equal(st.status, 200);
   const j = await jsonBody(st);
   assert.equal(j.demo, false);
-  assert.equal(j.version, "0.3.0");
+  assert.equal(j.version, "0.3.1");
   assert.ok(j.quota.requests > 0, "requests were counted");
   assert.equal(j.quota.requestsPct, Math.round((100 * j.quota.requests) / 100000));
   assert.ok(j.quota.d1Reads > 0);
@@ -969,7 +969,7 @@ test("UI script runs: dashboard fills clean-IP + tunnel, settings fill, pick-bes
   async function fetchStub(url) {
     const path = String(url).split("?")[0];
     const bodies = {
-      "/api/config-public": { setupNeeded: false, version: "0.3.0" },
+      "/api/config-public": { setupNeeded: false, version: "0.3.1" },
       "/api/me": { authed: true, setupNeeded: false },
       "/api/status": {
         quota: { requests: 10, requestsLimit: 100000, requestsPct: 0,
@@ -1031,4 +1031,300 @@ test("UI script runs: dashboard fills clean-IP + tunnel, settings fill, pick-bes
   assert.ok(best.ms >= 0);
   const one = await fns.testIpLatency("104.16.0.1");
   assert.ok(typeof one === "number" && one >= 0);
+});
+
+/* ---------------- UI fixes: row handlers, copy, radar, usage table ---------------- */
+/* Regression tests for the bugs Mori reported (Dec 2026): the users-table
+ * row buttons did nothing (the UUID was passed unquoted into the inline
+ * onclick handler, so every click was a SyntaxError), copy had no
+ * fallback when clipboard.writeText rejected and no feedback, the
+ * scanner had no radar animation, and the usage table had no totals. */
+
+const FIX_USER_A = {
+  id: "550e8400-e29b-41d4-a716-446655440000",
+  email: "user1", protocol: "vless",
+  uuid: "11111111-2222-3333-4444-555555555555",
+  gb_limit_bytes: 10 * 1073741824, used_bytes: 1073741824,
+  expiry_ms: Date.now() + 30 * 86400000, enabled: true,
+  sub_token: "aabbccddeeff0011",
+  link: "vless://11111111-2222-3333-4444-555555555555@panel.test:443"
+    + "?encryption=none&security=tls&sni=panel.test&type=ws&path=%2Fvless#user1",
+};
+const FIX_USER_B = {
+  id: "660e8400-e29b-41d4-a716-446655440001",
+  email: "user2", protocol: "trojan",
+  uuid: "22222222-3333-4444-5555-666666666666",
+  gb_limit_bytes: 0, used_bytes: 2 * 1073741824,
+  expiry_ms: Date.now() + 10 * 86400000, enabled: true,
+  sub_token: "bbccddeeff001122",
+  link: "trojan://22222222-3333-4444-5555-666666666666@panel.test:443"
+    + "?security=tls&sni=panel.test&type=ws&path=%2Fvless#user2",
+};
+
+/* A stub DOM rich enough to run the real UI script end to end:
+ * boot() -> loadDash() -> renderClean(), loadUsers(), the create form,
+ * row buttons, modal, copy (clipboard + textarea fallback), radar. */
+function makeFixEl(id) {
+  const classes = new Set();
+  const el = {
+    id,
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    checked: false,
+    style: {},
+    dataset: {},
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        if (f === undefined) { classes.has(c) ? classes.delete(c) : classes.add(c); }
+        else if (f) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    addEventListener() {},
+    select() {},
+    focus() {},
+    set onclick(fn) { this._onclick = fn; },
+    get onclick() { return this._onclick; },
+  };
+  return el;
+}
+
+function makeFixHarness({ clipboardMode = "ok" } = {}) {
+  const els = {};
+  const calls = [];
+  let execCommandCalls = 0;
+  let execCommandResult = true;
+  const users = [structuredClone(FIX_USER_A), structuredClone(FIX_USER_B)];
+  const documentStub = {
+    getElementById(id) { return (els[id] ||= makeFixEl(id)); },
+    querySelectorAll() { return []; },
+    createElement() { return makeFixEl("x"); },
+    documentElement: { lang: "fa", dir: "rtl" },
+    body: { appendChild() {}, removeChild() {} },
+    execCommand() { execCommandCalls++; return execCommandResult; },
+  };
+  const navigatorStub = {
+    clipboard: clipboardMode === "absent" ? undefined : {
+      writeText: async (s) => {
+        calls.push({ kind: "clipboard", text: s });
+        if (clipboardMode === "reject") throw new Error("denied");
+      },
+    },
+  };
+  async function fetchStub(url, opts = {}) {
+    const method = opts.method || "GET";
+    const path = String(url).split("?")[0];
+    calls.push({ kind: "fetch", method, path });
+    const ok = (status, body) => ({
+      status, json: async () => body,
+    });
+    if (path === "/api/config-public") {
+      return ok(200, { setupNeeded: false, version: "0.3.1" });
+    }
+    if (path === "/api/me") {
+      return ok(200, { authed: true, setupNeeded: false });
+    }
+    if (path === "/api/status") {
+      return ok(200, {
+        quota: { requests: 10, requestsLimit: 100000, requestsPct: 0,
+          d1Reads: 5, d1ReadsLimit: 5000000, d1ReadsPct: 0,
+          d1Writes: 2, d1WritesLimit: 100000, d1WritesPct: 0, warnings: [] },
+        users: { count: users.length,
+          usedBytes: users.reduce((a, u) => a + u.used_bytes, 0) },
+        cleanIp: { ip: "", ms: null, auto: false },
+        proxy: { enabled: false, upstream: "" },
+      });
+    }
+    if (path === "/api/users" && method === "GET") {
+      return ok(200, { users });
+    }
+    if (path === "/api/users" && method === "POST") {
+      const body = JSON.parse(opts.body);
+      const nu = {
+        id: "770e8400-e29b-41d4-a716-446655440002",
+        email: body.email, protocol: body.protocol || "vless",
+        uuid: "33333333-4444-5555-6666-777777777777",
+        gb_limit_bytes: Number(body.gb) * 1073741824, used_bytes: 0,
+        expiry_ms: Date.now() + Number(body.days) * 86400000, enabled: true,
+        sub_token: "ccddeeff00112233",
+        link: "vless://33333333-4444-5555-6666-777777777777@panel.test:443"
+          + "?encryption=none&security=tls&sni=panel.test&type=ws&path=%2Fvless#new1",
+      };
+      users.push(nu);
+      return ok(201, { user: nu });
+    }
+    if (path.startsWith("/api/users/") && method === "DELETE") {
+      const id = decodeURIComponent(path.slice("/api/users/".length));
+      const i = users.findIndex((u) => u.id === id);
+      if (i >= 0) users.splice(i, 1);
+      return ok(200, { ok: true });
+    }
+    if (path.startsWith("/api/users/") && method === "POST") {
+      return ok(200, { ok: true });
+    }
+    // FRONTED hosts for runScan / pick-best: any dummy response works,
+    // the code only measures time-to-settle.
+    return ok(200, {});
+  }
+  return {
+    els, calls, users,
+    documentStub, navigatorStub, fetchStub,
+    get execCommandCalls() { return execCommandCalls; },
+    set execCommandResult(v) { execCommandResult = v; },
+  };
+}
+
+async function runFixScript(h) {
+  const env = freshEnv();
+  const html = await (await call(env, req("/"))).text();
+  const script = html.match(/<script>\n([\s\S]*?)<\/script>/)[1];
+  const fns = new Function("document", "fetch", "performance", "location",
+    "navigator", "setTimeout", "clearTimeout", "prompt", "confirm",
+    script + "\n;return {loadUsers: loadUsers, renderUsers: renderUsers,"
+    + "openUser: openUser, delUser: delUser, copyText: copyText,"
+    + "copyFallback: copyFallback, runScan: runScan, showRadar: showRadar,"
+    + "toast: toast, loadDash: loadDash};")(
+    h.documentStub, h.fetchStub, performance,
+    { origin: "https://panel.test" }, h.navigatorStub,
+    setTimeout, clearTimeout,
+    () => "30", () => true);
+  await tick(30); // boot() -> loadDash() finishes
+  return fns;
+}
+
+test("UI fix: row buttons are quoted and compile; delete calls the API and refreshes the table", async () => {
+  const h = makeFixHarness();
+  const fns = await runFixScript(h);
+  await fns.loadUsers();
+  await tick(20);
+  const rowHtml = h.els.usersBody.innerHTML;
+  assert.match(rowHtml, /user1/);
+  assert.match(rowHtml, /user2/);
+  // every inline handler in the generated rows must compile (the bug was
+  // unquoted UUIDs: openUser(550e8400-...) is a SyntaxError in a browser)
+  const handlers = [...rowHtml.matchAll(/onclick='([^']*)'/g)].map((m) => m[1]);
+  assert.equal(handlers.length, 10, "5 buttons x 2 users");
+  for (const src of handlers) {
+    assert.doesNotThrow(() => new Function(src), "handler must compile: " + src);
+    assert.match(src, /"550e8400-e29b-41d4-a716-446655440000"|"660e8400-e29b-41d4-a716-446655440001"/,
+      "UUID is passed quoted: " + src);
+  }
+  assert.ok(handlers.some((s) => s.startsWith('delUser("')));
+  assert.ok(handlers.some((s) => s.startsWith('openUser("')));
+  // clicking delete (via the real delUser) removes the user and reloads
+  const before = h.calls.length;
+  fns.delUser(FIX_USER_A.id);
+  await tick(30);
+  assert.ok(h.calls.slice(before).some((c) => c.kind === "fetch"
+    && c.method === "DELETE" && c.path === "/api/users/" + FIX_USER_A.id),
+    "DELETE /api/users/<id> was called");
+  assert.equal(h.users.length, 1, "user removed from the list");
+  assert.doesNotMatch(h.els.usersBody.innerHTML, /user1/);
+  assert.match(h.els.usersBody.innerHTML, /user2/);
+});
+
+test("UI fix: create opens the new user's modal with its config link", async () => {
+  const h = makeFixHarness();
+  const fns = await runFixScript(h);
+  await fns.loadUsers();
+  await tick(20);
+  h.documentStub.getElementById("fEmail").value = "new1";
+  h.documentStub.getElementById("fProto").value = "vless";
+  h.documentStub.getElementById("fGb").value = "10";
+  h.documentStub.getElementById("fDays").value = "30";
+  assert.ok(h.els.createBtn.onclick, "create button is wired");
+  h.els.createBtn.onclick();
+  await tick(40);
+  assert.equal(h.els.modalTitle.textContent, "new1");
+  assert.ok(!h.els.modal.classList.contains("hidden"), "modal opens after create");
+  assert.match(h.els.modalBody.innerHTML, /vless:\/\//);
+  assert.match(h.els.modalBody.innerHTML, /33333333-4444-5555-6666-777777777777/);
+  // the modal copy buttons compile too
+  const handlers = [...h.els.modalBody.innerHTML.matchAll(/onclick='([^']*)'/g)].map((m) => m[1]);
+  assert.ok(handlers.length >= 2);
+  for (const src of handlers) {
+    assert.doesNotThrow(() => new Function(src), "modal handler must compile: " + src);
+  }
+});
+
+test("UI fix: copy falls back when clipboard rejects, and always shows a toast", async () => {
+  // clipboard rejects (e.g. in-app webview / iframe): textarea fallback runs
+  const h = makeFixHarness({ clipboardMode: "reject" });
+  const fns = await runFixScript(h);
+  fns.copyText("vless://example");
+  await tick(20);
+  assert.equal(h.execCommandCalls, 1, "fallback execCommand ran after clipboard rejection");
+  assert.equal(h.els.toast.textContent, "کپی شد ✓");
+  assert.ok(!h.els.toast.classList.contains("hidden"), "toast is visible");
+  // clipboard works: no fallback, same toast
+  const h2 = makeFixHarness({ clipboardMode: "ok" });
+  const fns2 = await runFixScript(h2);
+  fns2.copyText("vless://example");
+  await tick(20);
+  assert.equal(h2.execCommandCalls, 0, "no fallback when clipboard succeeds");
+  assert.equal(h2.els.toast.textContent, "کپی شد ✓");
+  // no clipboard API at all (old browser): fallback runs
+  const h3 = makeFixHarness({ clipboardMode: "absent" });
+  const fns3 = await runFixScript(h3);
+  fns3.copyText("vless://example");
+  await tick(20);
+  assert.equal(h3.execCommandCalls, 1);
+  assert.equal(h3.els.toast.textContent, "کپی شد ✓");
+  // fallback also fails (execCommand returns false): failure toast, not silence
+  const h4 = makeFixHarness({ clipboardMode: "reject" });
+  h4.execCommandResult = false;
+  const fns4 = await runFixScript(h4);
+  fns4.copyText("vless://example");
+  await tick(20);
+  assert.match(h4.els.toast.textContent, /کپی نشد/);
+});
+
+test("UI fix: radar shows while scanning and hides when done", async () => {
+  const h = makeFixHarness();
+  const fns = await runFixScript(h);
+  const env = freshEnv();
+  const html = await (await call(env, req("/"))).text();
+  assert.match(html, /id="radarBox" class="hidden"/);
+  assert.match(html, /class="radar"/);
+  assert.match(html, /@keyframes spin/);
+  assert.match(html, /conic-gradient/);
+  // radar starts hidden (the HTML ships it with class="hidden")
+  const rb = h.documentStub.getElementById("radarBox");
+  rb.classList.add("hidden");
+  assert.ok(rb.classList.contains("hidden"));
+  fns.runScan();
+  assert.ok(!h.els.radarBox.classList.contains("hidden"), "radar visible during scan");
+  assert.match(h.els.scanStatus.textContent, /در حال اسکن/);
+  await tick(60);
+  assert.ok(h.els.radarBox.classList.contains("hidden"), "radar hidden after scan");
+  assert.match(h.els.scanStatus.textContent, /تمام شد/);
+  assert.match(h.els.scanBody.innerHTML, /cloudflare\.com/);
+  // showRadar toggles directly too
+  fns.showRadar(true);
+  assert.ok(!h.els.radarBox.classList.contains("hidden"));
+  fns.showRadar(false);
+  assert.ok(h.els.radarBox.classList.contains("hidden"));
+});
+
+test("UI fix: usage table has a totals footer with summed usage", async () => {
+  const h = makeFixHarness();
+  const fns = await runFixScript(h);
+  await fns.loadUsers();
+  await tick(20);
+  const foot = h.els.usersFoot.innerHTML;
+  assert.match(foot, /مجموع/);
+  assert.match(foot, /\(2\)/);
+  // 1 GB + 2 GB used = 3.0 GB; cap 10 GB (user2 is unlimited)
+  assert.match(foot, /3\.0 GB/);
+  assert.match(foot, /10\.0 GB/);
+  // after deleting user1 the totals follow the table
+  fns.delUser(FIX_USER_A.id);
+  await tick(30);
+  const foot2 = h.els.usersFoot.innerHTML;
+  assert.match(foot2, /\(1\)/);
+  assert.match(foot2, /2\.0 GB/);
+  assert.match(foot2, /نامحدود/);
 });
