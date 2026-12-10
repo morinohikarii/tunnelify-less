@@ -350,6 +350,8 @@ export const SETTING_KEYS = [
   "custom_domain", "ws_path", "clean_ip",
   "auto_clean_ip", "clean_ip_ms",
   "direct_enabled",
+  "dial_url",
+  "dial_token",
   "proxy_enabled", "upstream_host", "upstream_port",
   "upstream_path", "upstream_tls", "upstream_uuid",
 ];
@@ -360,6 +362,8 @@ export const SETTING_DEFAULTS = {
   auto_clean_ip: "0",
   clean_ip_ms: "",
   direct_enabled: "1",
+  dial_url: "",
+  dial_token: "",
   proxy_enabled: "0",
   upstream_host: "",
   upstream_port: "443",
@@ -711,6 +715,12 @@ async function handleSettings(request, mdb) {
   if ("direct_enabled" in body) {
     next.direct_enabled = toFlag(body.direct_enabled);
   }
+  if (typeof body.dial_url === "string") {
+    next.dial_url = body.dial_url.trim();
+  }
+  if (typeof body.dial_token === "string") {
+    next.dial_token = body.dial_token.trim();
+  }
   if ("proxy_enabled" in body) {
     next.proxy_enabled = toFlag(body.proxy_enabled);
   }
@@ -884,11 +894,15 @@ export async function handleProxyUpgrade(request, mdb, ctx, deps = {}) {
     out.set(b, a.length);
     return out;
   };
+  /* Binary WebSocket frames carry the VLESS stream; they must survive
+   * byte-for-byte. `new Uint8Array(data)` is the catch-all for
+   * ArrayBuffer-like payloads (it also copies a Uint8Array) — a plain
+   * instanceof check misses frames whose buffer comes from another
+   * realm, which silently drops the whole message. */
   const toBytes = (data) => {
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    if (data instanceof Uint8Array) return data;
     if (typeof data === "string") return new TextEncoder().encode(data);
-    return new Uint8Array(0);
+    if (data instanceof Uint8Array) return data;
+    try { return new Uint8Array(data); } catch { return new Uint8Array(0); }
   };
   const flush = async () => {
     const delta = sessionBytes - flushedBytes;
@@ -915,9 +929,11 @@ export async function handleProxyUpgrade(request, mdb, ctx, deps = {}) {
     if (sessionBytes - flushedBytes >= 1048576) flush();
   };
 
-  serverSock.addEventListener("message", (ev) => {
+    /* Binary frames can arrive as a Blob in this runtime (no
+   * byteLength/length); those are read async, the rest goes
+   * through toBytes. */
+  const onChunk = (chunk) => {
     if (closed) return;
-    const chunk = toBytes(ev.data);
     if (authed) {
       sessionBytes += chunk.length;
       if (upstreamOpen && upstream) {
@@ -977,19 +993,35 @@ export async function handleProxyUpgrade(request, mdb, ctx, deps = {}) {
       });
       upstream.addEventListener("message", (ev2) => {
         if (closed) return;
-        const data = toBytes(ev2.data);
-        sessionBytes += data.length;
-        try { serverSock.send(data); } catch { /* ignore */ }
-        maybeFlush();
-        if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
-          flush();
-          closeAll();
+        const data = ev2.data;
+        const forward = (bytes) => {
+          sessionBytes += bytes.length;
+          try { serverSock.send(bytes); } catch { /* ignore */ }
+          maybeFlush();
+          if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+            flush();
+            closeAll();
+          }
+        };
+        if (typeof Blob !== "undefined" && data instanceof Blob) {
+          data.arrayBuffer().then((ab) => forward(new Uint8Array(ab))).catch(() => closeAll());
+          return;
         }
+        forward(toBytes(data));
       });
       const upGone = () => closeAll();
       upstream.addEventListener("close", upGone);
       upstream.addEventListener("error", upGone);
     }).catch(() => closeAll());
+  };
+  serverSock.addEventListener("message", (ev) => {
+    if (closed) return;
+    const data = ev.data;
+    if (typeof Blob !== "undefined" && data instanceof Blob) {
+      data.arrayBuffer().then((ab) => onChunk(new Uint8Array(ab))).catch(() => closeAll());
+      return;
+    }
+    onChunk(toBytes(data));
   });
   serverSock.addEventListener("close", () => closeAll());
   serverSock.addEventListener("error", () => closeAll());
@@ -1000,19 +1032,22 @@ export async function handleProxyUpgrade(request, mdb, ctx, deps = {}) {
 /* Direct mode (ZEUS-style): the Worker itself is the VLESS endpoint,
  * no server of your own is needed. The client connects VLESS-over-
  * WebSocket to this panel host; the Worker validates the UUID against
- * the D1 users table, dials the requested address with Cloudflare's
- * TCP sockets, and pipes bytes both ways, counting them toward the
- * user's GB cap (payload bytes out + bytes back; the VLESS header
- * itself is consumed here, not forwarded). Only TCP is possible —
- * UDP and MUX are closed, because a TCP socket cannot carry them.
- * Returns null when direct mode is off, the path does not match, or
- * this runtime cannot serve a WebSocket upgrade (the caller falls
- * through to the normal router). `deps` lets tests inject stub
- * sockets: { createPair, createSocket }.
- * The TCP dial is a lazy dynamic import of "cloudflare:sockets": the
- * module does not exist outside Workers, so a static import would
- * break the Node tests; the import only runs when a real dial is
- * attempted (after auth), never in tests that inject createSocket. */
+ * the D1 users table, strips the VLESS header, and relays the raw
+ * stream to the tiny `tunnelify-dial` Worker, which dials the requested
+ * address with Cloudflare's TCP sockets and pipes bytes back. Only TCP
+ * is possible — UDP and MUX are closed, because a TCP socket cannot
+ * carry them. Returns null when direct mode is off, the path does not
+ * match, or this runtime cannot serve a WebSocket upgrade (the caller
+ * falls through to the normal router). `deps` lets tests inject stubs:
+ * { createPair, createDialWs }.
+ *
+ * Why a relay instead of dialling here: this panel's bundle must NOT
+ * import cloudflare:sockets — any such import (dynamic literal, dynamic
+ * computed, or static) makes production reject the whole Worker with
+ * error 1101 a couple of minutes after deploy, even though the import
+ * is never executed by plain requests. The dial Worker is tiny, and
+ * the same import works fine there. The dial token lives in D1
+ * settings (dial_url / dial_token) and never reaches the client. */
 export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
   const enabled = await getSetting(mdb, "direct_enabled");
   /* Absent means the default: direct mode is on unless explicitly "0". */
@@ -1023,15 +1058,17 @@ export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
 
   const createPair = deps.createPair
     || (() => Object.values(new WebSocketPair()));
-  const createSocket = deps.createSocket || (async (opts) => {
-    /* NOTE: the specifier must NOT be a string literal here. A literal
-     * dynamic import("cloudflare:sockets") makes the production runtime
-     * reject the whole Worker at instantiation (error 1101 on every
-     * request, even ones that never dial). esbuild constant-folds plain
-     * string concatenation, so the specifier is built with join() and
-     * resolves only when a real dial is attempted (after auth). */
-    const mod = await import(["cloudflare", "sockets"].join(":"));
-    return mod.connect(opts);
+  const createDialWs = deps.createDialWs || (async (host, port) => {
+    const dialUrl = (await getSetting(mdb, "dial_url")) || "";
+    const dialToken = (await getSetting(mdb, "dial_token")) || "";
+    if (!dialUrl || !dialToken) throw new Error("dial not configured");
+    const u = dialUrl.replace(/\/$/, "") + "/dial?host=" + encodeURIComponent(host)
+      + "&port=" + port + "&token=" + encodeURIComponent(dialToken);
+    const res = await fetch(u, { headers: { Upgrade: "websocket" } });
+    const ws = res.webSocket;
+    if (!ws) throw new Error("dial upgrade failed");
+    ws.accept();
+    return ws;
   });
   let pair;
   try {
@@ -1049,9 +1086,8 @@ export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
   let user = null;
   let baseUsed = 0;
   let limitBytes = 0;
-  let tcp = null;
-  let writer = null;
-  let tcpOpen = false;
+  let dialWs = null;
+  let dialOpen = false;
   let pending = [];
   let sessionBytes = 0;
   let flushedBytes = 0;
@@ -1063,11 +1099,15 @@ export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
     out.set(b, a.length);
     return out;
   };
+  /* Binary WebSocket frames carry the VLESS stream; they must survive
+   * byte-for-byte. `new Uint8Array(data)` is the catch-all for
+   * ArrayBuffer-like payloads (it also copies a Uint8Array) — a plain
+   * instanceof check misses frames whose buffer comes from another
+   * realm, which silently drops the whole message. */
   const toBytes = (data) => {
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    if (data instanceof Uint8Array) return data;
     if (typeof data === "string") return new TextEncoder().encode(data);
-    return new Uint8Array(0);
+    if (data instanceof Uint8Array) return data;
+    try { return new Uint8Array(data); } catch { return new Uint8Array(0); }
   };
   const flush = async () => {
     const delta = sessionBytes - flushedBytes;
@@ -1088,52 +1128,50 @@ export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
     closed = true;
     flushWait();
     try { serverSock.close(); } catch { /* ignore */ }
-    try { if (writer) writer.close(); } catch { /* ignore */ }
-    try { if (tcp) tcp.close(); } catch { /* ignore */ }
+    try { if (dialWs) dialWs.close(); } catch { /* ignore */ }
   };
   const maybeFlush = () => {
     if (sessionBytes - flushedBytes >= 1048576) flush();
   };
-  /* Read loop: target -> client. Runs once the socket is open. */
-  const pumpFromTarget = async () => {
-    let reader;
-    try {
-      reader = tcp.readable.getReader();
-    } catch {
-      closeAll();
-      return;
-    }
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (closed) break;
-        const data = toBytes(value);
-        sessionBytes += data.length;
+  /* Target -> client: bytes arriving on the dial WebSocket go straight
+   * to the client. Attached once the dial is up. */
+  const attachDial = () => {
+    dialWs.addEventListener("close", () => closeAll());
+    dialWs.addEventListener("error", () => closeAll());
+    dialWs.addEventListener("message", (ev) => {
+      if (closed) return;
+      const data = ev.data;
+      const forward = (bytes) => {
+        sessionBytes += bytes.length;
         try {
-          serverSock.send(data);
+          serverSock.send(bytes);
         } catch {
-          break;
+          closeAll();
+          return;
         }
         maybeFlush();
         if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
           flush();
           closeAll();
-          break;
         }
+      };
+      if (typeof Blob !== "undefined" && data instanceof Blob) {
+        data.arrayBuffer().then((ab) => forward(new Uint8Array(ab))).catch(() => closeAll());
+        return;
       }
-    } catch { /* socket error ends the session */ }
-    try { reader.releaseLock(); } catch { /* ignore */ }
-    closeAll();
+      forward(toBytes(data));
+    });
   };
 
-  serverSock.addEventListener("message", (ev) => {
+    /* Binary frames can arrive as a Blob in this runtime (no
+   * byteLength/length); those are read async, the rest goes
+   * through toBytes. */
+  const onChunk = (chunk) => {
     if (closed) return;
-    const chunk = toBytes(ev.data);
     if (authed) {
       sessionBytes += chunk.length;
-      if (tcpOpen && writer) {
-        writer.write(chunk).catch(() => closeAll());
+      if (dialOpen && dialWs) {
+        try { dialWs.send(chunk); } catch { closeAll(); return; }
       } else {
         pending.push(chunk);
       }
@@ -1162,67 +1200,63 @@ export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
         closeAll();
         return;
       }
-      let sock;
+      let ws;
       try {
-        sock = await createSocket({
-          hostname: parsed.address, port: parsed.port,
-        });
-      } catch {
+        ws = await createDialWs(parsed.address, parsed.port);
+      } catch (e) {
         closeAll();
         return;
       }
       if (closed) {
-        try { sock.close(); } catch { /* ignore */ }
+        try { ws.close(); } catch { /* ignore */ }
         return;
       }
-      tcp = sock;
+      dialWs = ws;
       user = u;
       baseUsed = u.used_bytes || 0;
       limitBytes = u.gb_limit_bytes || 0;
       authed = true;
+      dialOpen = true;
+      attachDial();
+      /* The dial Worker only answers 101 after its TCP dial succeeds,
+       * so the target is already connected: answer the client at once. */
       try {
-        writer = tcp.writable.getWriter();
-      } catch {
+        serverSock.send(new Uint8Array([0, 0]));
+      } catch (e) {
         closeAll();
         return;
       }
-      const open = tcp.opened && typeof tcp.opened.then === "function"
-        ? tcp.opened : Promise.resolve();
-      open.then(() => {
-        if (closed) return;
-        tcpOpen = true;
-        try {
-          serverSock.send(new Uint8Array([0, 0]));
-        } catch {
-          closeAll();
-          return;
-        }
-        const first = [payload, ...pending];
-        pending = [];
-        for (const p of first) {
-          if (!p || p.length === 0) continue;
-          writer.write(p).catch(() => closeAll());
-        }
-        /* The first payload was not counted on arrival (it came with
-         * the header, before auth); pending chunks already were. */
-        if (payload && payload.length) sessionBytes += payload.length;
-        maybeFlush();
-        if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
-          flush();
-          closeAll();
-          return;
-        }
-        pumpFromTarget();
-      }).catch(() => closeAll());
-      if (tcp.closed && typeof tcp.closed.then === "function") {
-        tcp.closed.then(() => closeAll()).catch(() => closeAll());
+      const first = [payload, ...pending];
+      pending = [];
+      for (const p of first) {
+        if (!p || p.length === 0) continue;
+        try { dialWs.send(p); } catch { closeAll(); return; }
+      }
+      /* The first payload was not counted on arrival (it came with
+       * the header, before auth); pending chunks already were. */
+      if (payload && payload.length) sessionBytes += payload.length;
+      maybeFlush();
+      if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+        flush();
+        closeAll();
+        return;
       }
     }).catch(() => closeAll());
+  };
+  serverSock.addEventListener("message", (ev) => {
+    if (closed) return;
+    const data = ev.data;
+    if (typeof Blob !== "undefined" && data instanceof Blob) {
+      data.arrayBuffer().then((ab) => onChunk(new Uint8Array(ab))).catch(() => closeAll());
+      return;
+    }
+    onChunk(toBytes(data));
   });
-  serverSock.addEventListener("close", () => closeAll());
+
+    serverSock.addEventListener("close", () => closeAll());
   serverSock.addEventListener("error", () => closeAll());
 
-  return proxyResponse(clientSock);
+return proxyResponse(clientSock);
 }
 
 /* ---------------- router ---------------- */
