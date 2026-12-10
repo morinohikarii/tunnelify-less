@@ -26,6 +26,7 @@ import worker, {
   proxyUserAllowed,
   proxyOverLimit,
   handleProxyUpgrade,
+  handleDirectUpgrade,
   MeteredDb,
   FREE_LIMITS,
 } from "./worker.js";
@@ -467,7 +468,7 @@ test("status shows quota counters growing", async () => {
   assert.equal(st.status, 200);
   const j = await jsonBody(st);
   assert.equal(j.demo, false);
-  assert.equal(j.version, "0.3.1");
+  assert.equal(j.version, "0.4.0");
   assert.ok(j.quota.requests > 0, "requests were counted");
   assert.equal(j.quota.requestsPct, Math.round((100 * j.quota.requests) / 100000));
   assert.ok(j.quota.d1Reads > 0);
@@ -886,6 +887,181 @@ test("proxy cuts off at the GB cap and counts the bytes", async () => {
   assert.ok(env.DB.users.get(user.id).used_bytes > 0, "bytes were still counted");
 });
 
+/* --- direct mode (Worker as its own VLESS endpoint) --- */
+
+/* Stub for a Cloudflare TCP socket (cloudflare:sockets): readable and
+ * writable streams, an already-resolved `opened`, a `closed` promise
+ * that resolves on close(). pushFromTarget() feeds bytes the target
+ * would send back. */
+class StubTcpSocket {
+  constructor() {
+    this.written = [];
+    this.dial = null;
+    this.closeCalled = false;
+    this.opened = Promise.resolve();
+    let resolveClosed;
+    this.closed = new Promise((r) => { resolveClosed = r; });
+    this._resolveClosed = resolveClosed;
+    this._push = null;
+    this._closeStream = null;
+    this.readable = new ReadableStream({
+      start: (c) => {
+        this._push = (chunk) => c.enqueue(new Uint8Array(chunk));
+        this._closeStream = () => { try { c.close(); } catch { /* ignore */ } };
+      },
+    });
+    this.writable = new WritableStream({
+      write: (chunk) => { this.written.push(Buffer.from(chunk)); },
+    });
+  }
+  pushFromTarget(data) {
+    if (this._push) this._push(Buffer.from(data));
+  }
+  close() {
+    if (this.closeCalled) return;
+    this.closeCalled = true;
+    try { if (this._closeStream) this._closeStream(); } catch { /* ignore */ }
+    this._resolveClosed();
+  }
+}
+
+function directEnv(overUser = {}) {
+  const env = freshEnv();
+  const user = {
+    id: "u-direct", email: "direct@example", uuid: PROXY_USER_UUID,
+    protocol: "vless", gb_limit_bytes: 10 * 1073741824, used_bytes: 0,
+    expiry_ms: Date.now() + 86400000, enabled: 1,
+    created_ms: Date.now(), sub_token: "aabbccddeeff0011",
+    ...overUser,
+  };
+  env.DB.users.set(user.id, user);
+  // direct_enabled defaults to "1"; the tunnel stays off here.
+  return { env, user };
+}
+
+function directDeps() {
+  let tcpSock = null;
+  let dial = null;
+  return {
+    get tcpSock() { return tcpSock; },
+    get dial() { return dial; },
+    createPair: stubPair,
+    createSocket: async (opts) => {
+      dial = opts;
+      tcpSock = new StubTcpSocket();
+      tcpSock.dial = opts;
+      return tcpSock;
+    },
+  };
+}
+
+test("direct e2e with stubs: auth, TCP dial, echo, byte counting", async () => {
+  const { env, user } = directEnv();
+  const deps = directDeps();
+  const mdb = new MeteredDb(env.DB);
+  const res = await handleDirectUpgrade(wsReq("/vless"), mdb, {}, deps);
+  assert.equal(res.proxyStatus, 101, "Node cannot build a real 101 Response; the socket rides along");
+  assert.ok(res.webSocket, "client socket is attached");
+  const client = res.webSocket;
+  const server = client.peer;
+  assert.ok(server.accepted, "server side accepted");
+
+  const first = vlessHeader(PROXY_USER_UUID, { payload: "hello" });
+  client.send(first);
+  await tick();
+  assert.ok(deps.tcpSock, "TCP socket created after auth");
+  assert.deepEqual(deps.dial, { hostname: "example.com", port: 443 });
+  // the 2-byte VLESS response header reaches the client
+  assert.ok(server.sent.some((b) => Buffer.from(b).equals(Buffer.from([0, 0]))),
+    "client got the 2-byte VLESS response");
+  // only the payload (not the VLESS header) was written to the target
+  assert.deepEqual(deps.tcpSock.written.map((b) => b.toString()), ["hello"]);
+
+  // target -> client
+  deps.tcpSock.pushFromTarget("world");
+  await tick();
+  assert.ok(server.sent.some((b) => Buffer.from(b).toString() === "world"),
+    "target data reached the client");
+
+  // client -> target after open
+  client.send(Buffer.from("more data"));
+  await tick();
+  assert.ok(deps.tcpSock.written.some((b) => b.toString() === "more data"));
+
+  // close flushes: 5 (hello) + 5 (world) + 9 (more data) = 19
+  client.close();
+  await tick(30);
+  assert.equal(env.DB.users.get(user.id).used_bytes, 19);
+  assert.ok(deps.tcpSock.closeCalled, "TCP socket closed with the client");
+});
+
+test("direct rejects unknown UUID, disabled user, expired user, UDP command", async () => {
+  async function attempt(overUser, headerOpts, headerUuid) {
+    const { env } = directEnv(overUser);
+    const deps = directDeps();
+    const mdb = new MeteredDb(env.DB);
+    const res = await handleDirectUpgrade(wsReq("/vless"), mdb, {}, deps);
+    const client = res.webSocket;
+    const server = client.peer;
+    client.send(vlessHeader(headerUuid || PROXY_USER_UUID, headerOpts));
+    await tick(30);
+    return { deps, server, env };
+  }
+  // unknown UUID: the header UUID is not any panel user's UUID
+  let r = await attempt({}, {}, "99999999-8888-7777-6666-555555555555");
+  assert.equal(r.deps.tcpSock, null, "no dial for an unknown UUID");
+  assert.ok(r.server.closed, "connection closed");
+  // disabled user
+  r = await attempt({ enabled: 0 });
+  assert.equal(r.deps.tcpSock, null);
+  assert.ok(r.server.closed);
+  // expired user
+  r = await attempt({ expiry_ms: Date.now() - 1000 });
+  assert.equal(r.deps.tcpSock, null);
+  assert.ok(r.server.closed);
+  // UDP command (parses, but direct mode only speaks TCP)
+  r = await attempt({}, { command: 2 });
+  assert.equal(r.deps.tcpSock, null);
+  assert.ok(r.server.closed);
+});
+
+test("direct cuts off at the GB cap and counts the bytes", async () => {
+  const { env, user } = directEnv({ gb_limit_bytes: 9, used_bytes: 0 });
+  const deps = directDeps();
+  const mdb = new MeteredDb(env.DB);
+  const res = await handleDirectUpgrade(wsReq("/vless"), mdb, {}, deps);
+  const client = res.webSocket;
+  const server = client.peer;
+  client.send(vlessHeader(PROXY_USER_UUID, { payload: "hello" })); // 5 bytes
+  await tick();
+  client.send(Buffer.from("more data")); // 5 + 9 = 14 > 9 cap
+  await tick(30);
+  assert.ok(server.closed, "connection cut when the cap is reached");
+  assert.ok(env.DB.users.get(user.id).used_bytes > 0, "bytes were still counted");
+});
+
+test("direct routing: disabled -> null, wrong path -> null", async () => {
+  const { env } = directEnv();
+  const deps = directDeps();
+  const mdb = new MeteredDb(env.DB);
+  env.DB.settings.set("direct_enabled", "0");
+  assert.equal(await handleDirectUpgrade(wsReq("/vless"), mdb, {}, deps), null);
+  env.DB.settings.set("direct_enabled", "1");
+  assert.equal(await handleDirectUpgrade(wsReq("/other"), mdb, {}, deps), null);
+});
+
+test("settings: direct_enabled defaults on, saves, and shows in status", async () => {
+  const { env, cookie } = await setupAuthed();
+  const s = await jsonBody(await call(env, req("/api/settings", { cookie })));
+  assert.equal(s.direct_enabled, "1", "direct is on by default");
+  const saved = await call(env, req("/api/settings", {
+    method: "POST", body: { direct_enabled: "0" }, cookie,
+  }));
+  assert.equal(saved.status, 200);
+  const st = await jsonBody(await call(env, req("/api/status", { cookie })));
+  assert.equal(st.direct.enabled, false);
+});
+
 /* ---------------- UI: new Feature A/B markers ---------------- */
 
 test("UI contains the auto-clean-IP and tunnel controls", async () => {
@@ -910,6 +1086,10 @@ test("UI contains the auto-clean-IP and tunnel controls", async () => {
   assert.match(html, /id="pTls"/);
   assert.match(html, /id="pUuid"/);
   assert.match(html, /id="saveProxyBtn"/);
+  // Direct mode (v0.4.0): settings toggle + dashboard indicator
+  assert.match(html, /id="dEnabled"/);
+  assert.match(html, /id="saveDirectBtn"/);
+  assert.match(html, /directOn/);
   // both languages carry the new strings
   assert.match(html, /tunnelOn/);
   assert.match(html, /pickedBest/);
@@ -969,7 +1149,7 @@ test("UI script runs: dashboard fills clean-IP + tunnel, settings fill, pick-bes
   async function fetchStub(url) {
     const path = String(url).split("?")[0];
     const bodies = {
-      "/api/config-public": { setupNeeded: false, version: "0.3.1" },
+      "/api/config-public": { setupNeeded: false, version: "0.4.0" },
       "/api/me": { authed: true, setupNeeded: false },
       "/api/status": {
         quota: { requests: 10, requestsLimit: 100000, requestsPct: 0,
@@ -1122,7 +1302,7 @@ function makeFixHarness({ clipboardMode = "ok" } = {}) {
       status, json: async () => body,
     });
     if (path === "/api/config-public") {
-      return ok(200, { setupNeeded: false, version: "0.3.1" });
+      return ok(200, { setupNeeded: false, version: "0.4.0" });
     }
     if (path === "/api/me") {
       return ok(200, { authed: true, setupNeeded: false });
