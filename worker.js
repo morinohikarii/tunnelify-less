@@ -8,12 +8,22 @@
  * The dashboard tracks the Worker's own request + D1 counters and
  * warns above 80%. These are our own bookkeeping, not Cloudflare's
  * authoritative numbers.
+ *
+ * Two ways a generated config can carry traffic (Feature B):
+ *   - Direct mode (default, ZEUS-style): the Worker itself is the
+ *     VLESS endpoint. No server of your own is needed: the client
+ *     connects to this panel host and the Worker dials the requested
+ *     address with Cloudflare's TCP sockets. TCP only — UDP/MUX are
+ *     closed, and the internet sees a Cloudflare edge IP.
+ *   - Tunnel mode: the Worker forwards the stream to your own
+ *     VLESS+WebSocket origin (proxy_enabled + upstream_*). When the
+ *     tunnel is configured it takes priority over direct mode.
  */
 
 import { qrcodegen } from "./qrcodegen.js";
 import { UI_HTML } from "./ui.js";
 
-export const VERSION = "0.3.1";
+export const VERSION = "0.4.0";
 export const FREE_LIMITS = {
   requestsPerDay: 100000,
   d1ReadsPerDay: 5000000,
@@ -331,12 +341,15 @@ async function setSetting(mdb, key, value) {
 }
 
 /* Settings keys and their defaults. auto_clean_ip / clean_ip_ms drive
- * Feature A (automatic clean IP); proxy_* drive Feature B (the Worker
- * as a VLESS tunnel). All are plain key/value rows in the settings
- * table, edited through /api/settings. */
+ * Feature A (automatic clean IP); direct_enabled drives direct mode
+ * (the Worker as its own VLESS endpoint, no server needed);
+ * proxy_* drive the tunnel (the Worker forwards to your own
+ * VLESS+WebSocket origin). All are plain key/value rows in the
+ * settings table, edited through /api/settings. */
 export const SETTING_KEYS = [
   "custom_domain", "ws_path", "clean_ip",
   "auto_clean_ip", "clean_ip_ms",
+  "direct_enabled",
   "proxy_enabled", "upstream_host", "upstream_port",
   "upstream_path", "upstream_tls", "upstream_uuid",
 ];
@@ -346,6 +359,7 @@ export const SETTING_DEFAULTS = {
   clean_ip: "",
   auto_clean_ip: "0",
   clean_ip_ms: "",
+  direct_enabled: "1",
   proxy_enabled: "0",
   upstream_host: "",
   upstream_port: "443",
@@ -570,6 +584,9 @@ async function handleStatus(request, mdb, date) {
       ms: s.clean_ip_ms === "" ? null : Number(s.clean_ip_ms),
       auto: s.auto_clean_ip === "1",
     },
+    direct: {
+      enabled: s.direct_enabled === "1",
+    },
     proxy: {
       enabled: s.proxy_enabled === "1",
       upstream: s.upstream_host
@@ -690,6 +707,9 @@ async function handleSettings(request, mdb) {
       }
       next.clean_ip_ms = String(n);
     }
+  }
+  if ("direct_enabled" in body) {
+    next.direct_enabled = toFlag(body.direct_enabled);
   }
   if ("proxy_enabled" in body) {
     next.proxy_enabled = toFlag(body.proxy_enabled);
@@ -977,6 +997,228 @@ export async function handleProxyUpgrade(request, mdb, ctx, deps = {}) {
   return proxyResponse(clientSock);
 }
 
+/* Direct mode (ZEUS-style): the Worker itself is the VLESS endpoint,
+ * no server of your own is needed. The client connects VLESS-over-
+ * WebSocket to this panel host; the Worker validates the UUID against
+ * the D1 users table, dials the requested address with Cloudflare's
+ * TCP sockets, and pipes bytes both ways, counting them toward the
+ * user's GB cap (payload bytes out + bytes back; the VLESS header
+ * itself is consumed here, not forwarded). Only TCP is possible —
+ * UDP and MUX are closed, because a TCP socket cannot carry them.
+ * Returns null when direct mode is off, the path does not match, or
+ * this runtime cannot serve a WebSocket upgrade (the caller falls
+ * through to the normal router). `deps` lets tests inject stub
+ * sockets: { createPair, createSocket }.
+ * The TCP dial is a lazy dynamic import of "cloudflare:sockets": the
+ * module does not exist outside Workers, so a static import would
+ * break the Node tests; the import only runs when a real dial is
+ * attempted (after auth), never in tests that inject createSocket. */
+export async function handleDirectUpgrade(request, mdb, ctx, deps = {}) {
+  const enabled = await getSetting(mdb, "direct_enabled");
+  /* Absent means the default: direct mode is on unless explicitly "0". */
+  if (enabled !== null && enabled !== undefined && enabled !== "1") return null;
+  const wsPath = (await getSetting(mdb, "ws_path")) || "/vless";
+  const url = new URL(request.url);
+  if (url.pathname !== wsPath) return null;
+
+  const createPair = deps.createPair
+    || (() => Object.values(new WebSocketPair()));
+  const createSocket = deps.createSocket || (async (opts) => {
+    const mod = await import("cloudflare:sockets");
+    return mod.connect(opts);
+  });
+  let pair;
+  try {
+    pair = createPair();
+  } catch {
+    return null; // no WebSocketPair in this runtime (e.g. Node tests)
+  }
+  const clientSock = pair[0];
+  const serverSock = pair[1];
+  serverSock.accept();
+
+  let buf = new Uint8Array(0);
+  let authing = false;
+  let authed = false;
+  let user = null;
+  let baseUsed = 0;
+  let limitBytes = 0;
+  let tcp = null;
+  let writer = null;
+  let tcpOpen = false;
+  let pending = [];
+  let sessionBytes = 0;
+  let flushedBytes = 0;
+  let closed = false;
+
+  const append = (a, b) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a);
+    out.set(b, a.length);
+    return out;
+  };
+  const toBytes = (data) => {
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (data instanceof Uint8Array) return data;
+    if (typeof data === "string") return new TextEncoder().encode(data);
+    return new Uint8Array(0);
+  };
+  const flush = async () => {
+    const delta = sessionBytes - flushedBytes;
+    if (!user || delta <= 0) return;
+    flushedBytes = sessionBytes;
+    try {
+      await flushProxyUsage(mdb, user.id, delta);
+    } catch { /* accounting must never break the stream */ }
+  };
+  const flushWait = () => {
+    const p = flush();
+    if (ctx && typeof ctx.waitUntil === "function") {
+      try { ctx.waitUntil(p); } catch { /* ignore */ }
+    }
+  };
+  const closeAll = () => {
+    if (closed) return;
+    closed = true;
+    flushWait();
+    try { serverSock.close(); } catch { /* ignore */ }
+    try { if (writer) writer.close(); } catch { /* ignore */ }
+    try { if (tcp) tcp.close(); } catch { /* ignore */ }
+  };
+  const maybeFlush = () => {
+    if (sessionBytes - flushedBytes >= 1048576) flush();
+  };
+  /* Read loop: target -> client. Runs once the socket is open. */
+  const pumpFromTarget = async () => {
+    let reader;
+    try {
+      reader = tcp.readable.getReader();
+    } catch {
+      closeAll();
+      return;
+    }
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (closed) break;
+        const data = toBytes(value);
+        sessionBytes += data.length;
+        try {
+          serverSock.send(data);
+        } catch {
+          break;
+        }
+        maybeFlush();
+        if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+          flush();
+          closeAll();
+          break;
+        }
+      }
+    } catch { /* socket error ends the session */ }
+    try { reader.releaseLock(); } catch { /* ignore */ }
+    closeAll();
+  };
+
+  serverSock.addEventListener("message", (ev) => {
+    if (closed) return;
+    const chunk = toBytes(ev.data);
+    if (authed) {
+      sessionBytes += chunk.length;
+      if (tcpOpen && writer) {
+        writer.write(chunk).catch(() => closeAll());
+      } else {
+        pending.push(chunk);
+      }
+      maybeFlush();
+      if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+        flush();
+        closeAll();
+      }
+      return;
+    }
+    buf = append(buf, chunk);
+    if (authing) return;
+    const parsed = parseVlessHeader(buf);
+    if (parsed === null) return; // header not complete yet
+    if (parsed.error || parsed.command !== 1) {
+      closeAll(); // malformed header, or UDP/MUX (TCP only)
+      return;
+    }
+    authing = true;
+    const payload = parsed.payload; // bytes after the header
+    getUserByUuid(mdb, parsed.uuid).then(async (u) => {
+      if (closed) return;
+      const why = proxyUserAllowed(u);
+      if (why) { closeAll(); return; }
+      if (u.gb_limit_bytes > 0 && u.used_bytes >= u.gb_limit_bytes) {
+        closeAll();
+        return;
+      }
+      let sock;
+      try {
+        sock = await createSocket({
+          hostname: parsed.address, port: parsed.port,
+        });
+      } catch {
+        closeAll();
+        return;
+      }
+      if (closed) {
+        try { sock.close(); } catch { /* ignore */ }
+        return;
+      }
+      tcp = sock;
+      user = u;
+      baseUsed = u.used_bytes || 0;
+      limitBytes = u.gb_limit_bytes || 0;
+      authed = true;
+      try {
+        writer = tcp.writable.getWriter();
+      } catch {
+        closeAll();
+        return;
+      }
+      const open = tcp.opened && typeof tcp.opened.then === "function"
+        ? tcp.opened : Promise.resolve();
+      open.then(() => {
+        if (closed) return;
+        tcpOpen = true;
+        try {
+          serverSock.send(new Uint8Array([0, 0]));
+        } catch {
+          closeAll();
+          return;
+        }
+        const first = [payload, ...pending];
+        pending = [];
+        for (const p of first) {
+          if (!p || p.length === 0) continue;
+          writer.write(p).catch(() => closeAll());
+        }
+        /* The first payload was not counted on arrival (it came with
+         * the header, before auth); pending chunks already were. */
+        if (payload && payload.length) sessionBytes += payload.length;
+        maybeFlush();
+        if (proxyOverLimit(baseUsed, sessionBytes, limitBytes)) {
+          flush();
+          closeAll();
+          return;
+        }
+        pumpFromTarget();
+      }).catch(() => closeAll());
+      if (tcp.closed && typeof tcp.closed.then === "function") {
+        tcp.closed.then(() => closeAll()).catch(() => closeAll());
+      }
+    }).catch(() => closeAll());
+  });
+  serverSock.addEventListener("close", () => closeAll());
+  serverSock.addEventListener("error", () => closeAll());
+
+  return proxyResponse(clientSock);
+}
+
 /* ---------------- router ---------------- */
 
 export async function handleFetch(request, env, ctx) {
@@ -986,12 +1228,14 @@ export async function handleFetch(request, env, ctx) {
   const date = todayStr();
   let res;
   try {
-    /* WebSocket upgrades to the WS path are the tunnel (Feature B).
+    /* WebSocket upgrades to the WS path are the VLESS endpoint
+     * (Feature B): the configured tunnel first, direct mode second.
      * Anything else falls through to the normal HTTP routes below. */
     let proxied = null;
     const upgrade = (request.headers.get("Upgrade") || "").toLowerCase();
     if (upgrade === "websocket") {
       proxied = await handleProxyUpgrade(request, mdb, ctx);
+      if (!proxied) proxied = await handleDirectUpgrade(request, mdb, ctx);
     }
     if (proxied) {
       res = proxied;
