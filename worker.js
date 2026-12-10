@@ -13,7 +13,7 @@
 import { qrcodegen } from "./qrcodegen.js";
 import { UI_HTML } from "./ui.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 export const FREE_LIMITS = {
   requestsPerDay: 100000,
   d1ReadsPerDay: 5000000,
