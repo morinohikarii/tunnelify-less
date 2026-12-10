@@ -889,42 +889,6 @@ test("proxy cuts off at the GB cap and counts the bytes", async () => {
 
 /* --- direct mode (Worker as its own VLESS endpoint) --- */
 
-/* Stub for a Cloudflare TCP socket (cloudflare:sockets): readable and
- * writable streams, an already-resolved `opened`, a `closed` promise
- * that resolves on close(). pushFromTarget() feeds bytes the target
- * would send back. */
-class StubTcpSocket {
-  constructor() {
-    this.written = [];
-    this.dial = null;
-    this.closeCalled = false;
-    this.opened = Promise.resolve();
-    let resolveClosed;
-    this.closed = new Promise((r) => { resolveClosed = r; });
-    this._resolveClosed = resolveClosed;
-    this._push = null;
-    this._closeStream = null;
-    this.readable = new ReadableStream({
-      start: (c) => {
-        this._push = (chunk) => c.enqueue(new Uint8Array(chunk));
-        this._closeStream = () => { try { c.close(); } catch { /* ignore */ } };
-      },
-    });
-    this.writable = new WritableStream({
-      write: (chunk) => { this.written.push(Buffer.from(chunk)); },
-    });
-  }
-  pushFromTarget(data) {
-    if (this._push) this._push(Buffer.from(data));
-  }
-  close() {
-    if (this.closeCalled) return;
-    this.closeCalled = true;
-    try { if (this._closeStream) this._closeStream(); } catch { /* ignore */ }
-    this._resolveClosed();
-  }
-}
-
 function directEnv(overUser = {}) {
   const env = freshEnv();
   const user = {
@@ -939,23 +903,24 @@ function directEnv(overUser = {}) {
   return { env, user };
 }
 
+/* The dial side is a plain WebSocket (StubSocket): the panel sends raw
+ * bytes with .send(), the "target" answers by emitting a message. */
 function directDeps() {
-  let tcpSock = null;
+  let dialWs = null;
   let dial = null;
   return {
-    get tcpSock() { return tcpSock; },
+    get dialWs() { return dialWs; },
     get dial() { return dial; },
     createPair: stubPair,
-    createSocket: async (opts) => {
-      dial = opts;
-      tcpSock = new StubTcpSocket();
-      tcpSock.dial = opts;
-      return tcpSock;
+    createDialWs: async (host, port) => {
+      dial = { hostname: host, port };
+      dialWs = new StubSocket();
+      return dialWs;
     },
   };
 }
 
-test("direct e2e with stubs: auth, TCP dial, echo, byte counting", async () => {
+test("direct e2e with stubs: auth, dial relay, echo, byte counting", async () => {
   const { env, user } = directEnv();
   const deps = directDeps();
   const mdb = new MeteredDb(env.DB);
@@ -969,16 +934,16 @@ test("direct e2e with stubs: auth, TCP dial, echo, byte counting", async () => {
   const first = vlessHeader(PROXY_USER_UUID, { payload: "hello" });
   client.send(first);
   await tick();
-  assert.ok(deps.tcpSock, "TCP socket created after auth");
+  assert.ok(deps.dialWs, "dial WebSocket created after auth");
   assert.deepEqual(deps.dial, { hostname: "example.com", port: 443 });
   // the 2-byte VLESS response header reaches the client
   assert.ok(server.sent.some((b) => Buffer.from(b).equals(Buffer.from([0, 0]))),
     "client got the 2-byte VLESS response");
   // only the payload (not the VLESS header) was written to the target
-  assert.deepEqual(deps.tcpSock.written.map((b) => b.toString()), ["hello"]);
+  assert.deepEqual(deps.dialWs.sent.map((b) => Buffer.from(b).toString()), ["hello"]);
 
   // target -> client
-  deps.tcpSock.pushFromTarget("world");
+  deps.dialWs._emit("message", Buffer.from("world"));
   await tick();
   assert.ok(server.sent.some((b) => Buffer.from(b).toString() === "world"),
     "target data reached the client");
@@ -986,13 +951,13 @@ test("direct e2e with stubs: auth, TCP dial, echo, byte counting", async () => {
   // client -> target after open
   client.send(Buffer.from("more data"));
   await tick();
-  assert.ok(deps.tcpSock.written.some((b) => b.toString() === "more data"));
+  assert.ok(deps.dialWs.sent.some((b) => Buffer.from(b).toString() === "more data"));
 
   // close flushes: 5 (hello) + 5 (world) + 9 (more data) = 19
   client.close();
   await tick(30);
   assert.equal(env.DB.users.get(user.id).used_bytes, 19);
-  assert.ok(deps.tcpSock.closeCalled, "TCP socket closed with the client");
+  assert.ok(deps.dialWs.closed, "dial WebSocket closed with the client");
 });
 
 test("direct rejects unknown UUID, disabled user, expired user, UDP command", async () => {
@@ -1009,19 +974,19 @@ test("direct rejects unknown UUID, disabled user, expired user, UDP command", as
   }
   // unknown UUID: the header UUID is not any panel user's UUID
   let r = await attempt({}, {}, "99999999-8888-7777-6666-555555555555");
-  assert.equal(r.deps.tcpSock, null, "no dial for an unknown UUID");
+  assert.equal(r.deps.dialWs, null, "no dial for an unknown UUID");
   assert.ok(r.server.closed, "connection closed");
   // disabled user
   r = await attempt({ enabled: 0 });
-  assert.equal(r.deps.tcpSock, null);
+  assert.equal(r.deps.dialWs, null);
   assert.ok(r.server.closed);
   // expired user
   r = await attempt({ expiry_ms: Date.now() - 1000 });
-  assert.equal(r.deps.tcpSock, null);
+  assert.equal(r.deps.dialWs, null);
   assert.ok(r.server.closed);
   // UDP command (parses, but direct mode only speaks TCP)
   r = await attempt({}, { command: 2 });
-  assert.equal(r.deps.tcpSock, null);
+  assert.equal(r.deps.dialWs, null);
   assert.ok(r.server.closed);
 });
 
